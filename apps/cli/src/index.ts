@@ -1,0 +1,55 @@
+export { runCli, type CliDeps } from "./cli";
+export {
+  buildCoreProfiles,
+  loadConfig,
+  profileSummaries,
+  resolveDefaultProfile,
+  resolveSocketPath,
+  resolveStateDir,
+  type CliConfig,
+  type ConfigProfile,
+  type Env,
+  type LoadedConfig,
+} from "./config";
+export {
+  composeProviders,
+  createAdapters,
+  createStrategies,
+  startServer,
+  type ComposeOptions,
+  type ProviderComposition,
+  type ServerHandle,
+} from "./compose";
+export { connectClient, closeClient } from "./client";
+export { createFlow, type FlowOptions } from "./flow";
+export { runDoctor, type DoctorCheck, type DoctorResult } from "./doctor";
+export {
+  runBoardCommand,
+  type BoardLike,
+  type BoardModule,
+} from "./board-command";
+export {
+  artifactType,
+  artifactValue,
+  emitArtifact,
+  normalizeArtifact,
+  renderArtifact,
+  writeArtifactToPath,
+} from "./output";
+export { loadScript } from "./script";
+export { watchRun } from "./watch";
+export * from "./errors";
+export type {
+  AgentFlowEvent,
+  ArtifactDeclaration,
+  ArtifactResult,
+  ClientLike,
+  FlowFacade,
+  Profile,
+  RunPlan,
+  RunRequest,
+  RunSnapshot,
+  SendOptions,
+  WaveSpec,
+  Writer,
+} from "./types";

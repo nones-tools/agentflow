@@ -1,0 +1,86 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "agentflow-monorepo",
+      "devDependencies": {
+        "@types/bun": "1.4.5",
+      },
+    },
+    "apps/cli": {
+      "name": "@nones/agentflow",
+      "version": "0.1.0",
+      "bin": {
+        "agentflow": "./src/main.ts",
+      },
+      "dependencies": {
+        "@nones/agentflow-beads": "workspace:^",
+        "@nones/agentflow-core": "workspace:^",
+        "@nones/agentflow-opencode": "workspace:^",
+        "@nones/agentflow-strategy-agent": "workspace:^",
+        "@nones/agentflow-strategy-goal": "workspace:^",
+        "@nones/agentflow-strategy-workflow": "workspace:^",
+      },
+    },
+    "apps/core": {
+      "name": "@nones/agentflow-core",
+      "version": "0.1.0",
+    },
+    "modules/beads": {
+      "name": "@nones/agentflow-beads",
+      "version": "0.1.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:^",
+      },
+    },
+    "providers/opencode": {
+      "name": "@nones/agentflow-opencode",
+      "version": "0.1.0",
+    },
+    "strategy/agent": {
+      "name": "@nones/agentflow-strategy-agent",
+      "version": "0.1.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:^",
+      },
+    },
+    "strategy/goal": {
+      "name": "@nones/agentflow-strategy-goal",
+      "version": "0.1.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:^",
+      },
+    },
+    "strategy/workflow": {
+      "name": "@nones/agentflow-strategy-workflow",
+      "version": "0.1.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:^",
+      },
+    },
+  },
+  "packages": {
+    "@nones/agentflow": ["@nones/agentflow@workspace:apps/cli"],
+
+    "@nones/agentflow-beads": ["@nones/agentflow-beads@workspace:modules/beads"],
+
+    "@nones/agentflow-core": ["@nones/agentflow-core@workspace:apps/core"],
+
+    "@nones/agentflow-opencode": ["@nones/agentflow-opencode@workspace:providers/opencode"],
+
+    "@nones/agentflow-strategy-agent": ["@nones/agentflow-strategy-agent@workspace:strategy/agent"],
+
+    "@nones/agentflow-strategy-goal": ["@nones/agentflow-strategy-goal@workspace:strategy/goal"],
+
+    "@nones/agentflow-strategy-workflow": ["@nones/agentflow-strategy-workflow@workspace:strategy/workflow"],
+
+    "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
+
+    "@types/node": ["@types/node@26.6.11", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ=="],
+
+    "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+  }
+}

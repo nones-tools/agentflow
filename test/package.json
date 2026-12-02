@@ -1,0 +1,11 @@
+{
+  "name": "agentflow-test-harness",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "test:offline": "bun test ./harness.test.ts",
+    "test:cli": "bun test ./e2e/cli.test.ts",
+    "test:core": "bun test ./e2e/core.test.ts"
+  }
+}

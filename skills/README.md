@@ -1,0 +1,20 @@
+# Install AgentFlow skills
+
+Copy the chosen skill directory, including its `references/` directory if present, into your agent's skill directory. Use a checkout or release matching your installed AgentFlow packages.
+
+| Skill                                             | Use it to                                                                    |
+| ------------------------------------------------- | ---------------------------------------------------------------------------- |
+| [opencode-workflows](opencode-workflows/SKILL.md) | Configure OpenCode, write a Bun workflow, follow runs and retrieve artifacts |
+| [agentflow-beads](agentflow-beads/SKILL.md)       | Enable the Beads module or operate the local board as a human                |
+| [agentflow-modules](agentflow-modules/SKILL.md)   | Add and test custom session-scoped module operations                         |
+
+For example, from the AgentFlow checkout, install the workflow skill for the current user or use the same structure under the consumer project's `.agents/skills/`.
+
+```sh
+mkdir -p ~/.agents/skills
+cp -R skills/opencode-workflows ~/.agents/skills/
+```
+
+Use the skill directory supported by your agent if it uses a different location. Ask the agent to use the skill by name and describe the task. Skills provide instructions. Install AgentFlow and configure a local OpenCode profile before running a workflow.
+
+Contributors: a public package, module, CLI or configuration change must update every affected skill here in the same change. Run the local skill validator for each changed skill directory.

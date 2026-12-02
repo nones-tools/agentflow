@@ -1,0 +1,41 @@
+# Author and operate a run
+
+Put your script in a trusted local project. Use either `.ts` or `.js`. Ask the installed CLI for its help and use the repository examples that match the installed version.
+
+Start the server with the intended profile configuration.
+
+```sh
+agentflow serve --config ~/.config/agentflow/config.json
+```
+
+A server bootstrap script can import `serve` from `@nones/agentflow-core`, pass the configured profile and adapter, register the needed strategies, and keep the returned server alive while awaited. Use the CLI for the standard OpenCode profile and standard strategy registry.
+
+Optional modules are programmatic and off by default. Pass `modules` to `startServer`/`serve` only for an assignment that explicitly needs them. The bundled Beads module is read-only unless `write: true` is deliberate; its instructions and native guards apply only to agents in that server's sessions.
+
+```ts
+import { createBeadsModule } from "@nones/agentflow-beads";
+import { startServer } from "@nones/agentflow/server";
+
+await startServer({
+  modules: [createBeadsModule({ cwd: "/canonical/repo", write: true })],
+});
+```
+
+The agent calls a registered operation by replying with exactly one JSON object, for example `{"agentflowTool":{"name":"beads.ready","arguments":{}}}`. Results return as bounded board data in the same session. Do not instruct an agent to run `bd` directly or to improvise argv.
+
+```sh
+agentflow run workflows/review.ts --profile opencode-work
+agentflow status RUN_ID
+agentflow attach RUN_ID reviewer
+agentflow send RUN_ID reviewer --message "Check the regression example."
+agentflow append RUN_ID next-wave.json
+agentflow seal RUN_ID
+agentflow output RUN_ID findings
+agentflow output RUN_ID findings --to findings.json
+```
+
+Choose the agent strategy for one bounded turn. Choose the workflow strategy for ordered waves and decide whether the next wave can be planned ahead or needs the earlier outputs. Choose the goal strategy for a repeated loop against specific acceptance criteria. Register a verifier when the program can validate evidence such as a parsed report or a test result. Pause on an explicit blocker and resume the same goal after the blocker is resolved.
+
+The server enforces the shared quota for all profiles in the same quota group. Check `agentflow limits` before adjusting a concurrency configuration. Distinguish a provider cooldown from a failed assignment.
+
+For an OpenCode agent producing a named output, declare its artifact in the run plan and specify the final JSON shape in the prompt. For example, return `{"artifacts":{"findings":[]}}` for a JSON artifact with ID `findings`. Read the result through `flow.output(runId, "findings")` or the CLI.

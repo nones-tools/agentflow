@@ -1,0 +1,57 @@
+{
+  "name": "@nones/agentflow",
+  "version": "0.1.0",
+  "description": "Local multi-agent control plane CLI",
+  "type": "module",
+  "bin": {
+    "agentflow": "./src/main.ts"
+  },
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./cli": {
+      "types": "./src/cli.ts",
+      "import": "./src/cli.ts",
+      "default": "./src/cli.ts"
+    },
+    "./server": {
+      "types": "./src/compose.ts",
+      "import": "./src/compose.ts",
+      "default": "./src/compose.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nones-tools/agentflow.git",
+    "directory": "apps/cli"
+  },
+  "scripts": {
+    "build": "bun build ./src/main.ts --target=bun --outdir=.tmp/build --packages external",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@nones/agentflow-beads": "workspace:^",
+    "@nones/agentflow-core": "workspace:^",
+    "@nones/agentflow-opencode": "workspace:^",
+    "@nones/agentflow-strategy-agent": "workspace:^",
+    "@nones/agentflow-strategy-goal": "workspace:^",
+    "@nones/agentflow-strategy-workflow": "workspace:^"
+  }
+}

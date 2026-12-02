@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "moduleDetection": "force",
+    "lib": ["ESNext"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "verbatimModuleSyntax": true,
+    "types": ["bun"],
+    "paths": {
+      "@nones/agentflow": ["./apps/cli/src/index.ts"],
+      "@nones/agentflow/cli": ["./apps/cli/src/cli.ts"],
+      "@nones/agentflow/server": ["./apps/cli/src/compose.ts"],
+      "@nones/agentflow-core": ["./apps/core/src/index.ts"],
+      "@nones/agentflow-core/types": ["./apps/core/src/types.ts"],
+      "@nones/agentflow-opencode": ["./providers/opencode/src/index.ts"],
+      "@nones/agentflow-strategy-agent": ["./strategy/agent/src/index.ts"],
+      "@nones/agentflow-strategy-workflow": [
+        "./strategy/workflow/src/index.ts"
+      ],
+      "@nones/agentflow-strategy-goal": ["./strategy/goal/src/index.ts"],
+      "@nones/agentflow-beads": ["./modules/beads/src/index.ts"],
+      "@nones/agentflow-beads/board": ["./modules/beads/src/board.ts"]
+    }
+  },
+  "include": [
+    "apps/*/src/**/*.ts",
+    "strategy/*/src/**/*.ts",
+    "providers/*/src/**/*.ts",
+    "modules/*/src/**/*.ts",
+    "examples/**/*.ts",
+    "scripts/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

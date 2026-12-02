@@ -4,3 +4,16 @@
 *.db
 .beads-credential-key
 .beads/proxieddb/
+
+# AgentFlow local build and runtime state
+node_modules/
+dist/
+coverage/
+.agentflow/
+*.sock
+.tmp/
+apps/cli/bin/
+*.tgz
+
+# Local Beads event log; keep events out of public history
+/.beads/interactions.jsonl

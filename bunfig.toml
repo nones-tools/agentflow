@@ -1,0 +1,4 @@
+[install]
+# Missing workspace packages must fail instead of being auto-installed from the
+# registry; consumer smoke tests run with an isolated cache and registry.
+auto = "disable"

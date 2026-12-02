@@ -1,0 +1,109 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Workspace package to verify and optionally publish
+        required: true
+        default: "@nones/agentflow"
+        type: choice
+        options:
+          - "@nones/agentflow"
+          - "@nones/agentflow-core"
+          - "@nones/agentflow-opencode"
+          - "@nones/agentflow-beads"
+          - "@nones/agentflow-strategy-agent"
+          - "@nones/agentflow-strategy-workflow"
+          - "@nones/agentflow-strategy-goal"
+      publish:
+        description: Publish to npm using the Trusted Publisher
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.package }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_PACKAGE: ${{ inputs.package }}
+
+jobs:
+  prepare:
+    name: verify and pack the selected workspace
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Validate requested publication
+        if: inputs.publish
+        env:
+          TRUSTED_PUBLISHER_ENABLED: ${{ vars.NPM_TRUSTED_PUBLISHER_ENABLED }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main || "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
+            echo 'Publication requires nones-tools/agentflow main and NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run verify
+      - name: Pack and smoke-test the exact candidate
+        id: pack
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          out="$RUNNER_TEMP/agentflow-release"
+          bun scripts/release.ts prepare --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out"
+          hash="$(bun -e 'console.log((await Bun.file(process.argv[1]).json()).sha256)' "$out/release.json")"
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agentflow-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/agentflow-release/*
+          if-no-files-found: error
+          overwrite: true
+
+  npm:
+    name: publish one package to npm (OIDC)
+    needs: prepare
+    if: inputs.publish && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.14.0
+      - name: Pin npm with Trusted Publishing support
+        run: npm install --global --ignore-scripts npm@11.21.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agentflow-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/agentflow-release
+      - name: Validate the artifact and publish it
+        shell: bash
+        env:
+          RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$RELEASE_SHA256"
+          out="$RUNNER_TEMP/agentflow-release"
+          tag="$(bun scripts/release.ts verify-artifact --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256" --check-registry true)"
+          npm publish "$out/package.tgz" --registry=https://registry.npmjs.org/ --access public --tag "$tag" --provenance --ignore-scripts

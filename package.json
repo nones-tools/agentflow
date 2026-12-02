@@ -1,0 +1,32 @@
+{
+  "name": "agentflow-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "workspaces": [
+    "apps/*",
+    "strategy/*",
+    "providers/*",
+    "modules/*"
+  ],
+  "scripts": {
+    "build": "bun run --workspaces --if-present build",
+    "cli": "bun apps/cli/src/main.ts",
+    "fmt": "bun fmt --no-script apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md SPEC.md docs skills",
+    "fmt:check": "bun fmt --no-script --check apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md SPEC.md docs skills",
+    "imports:check": "bun scripts/check-imports.ts",
+    "pack:check": "bun scripts/pack-check.ts",
+    "release:dry-run": "bun scripts/release.ts dry-run",
+    "test": "bun test",
+    "test:integration": "AGENTFLOW_CORE=1 AGENTFLOW_CLI=\"$PWD/apps/cli/src/main.ts\" bun test",
+    "typecheck": "bun check",
+    "verify": "bun run fmt:check && bun run imports:check && bun run build && bun run typecheck && bun run test:integration && bun run pack:check && bun run release:dry-run"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
+  }
+}

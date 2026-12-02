@@ -1,0 +1,15 @@
+{
+  "stateDir": "~/.local/state/agentflow",
+  "defaultProfile": { "env": "AGENTFLOW_PROFILE", "fallback": "local" },
+  "profiles": {
+    "local": {
+      "adapter": "opencode",
+      "endpoint": "http://127.0.0.1:4096",
+      "model": "provider/default-model",
+      "quotaGroup": "local",
+      "maxConcurrent": 2,
+      "initialConcurrent": 1,
+      "startsPerSecond": 1
+    }
+  }
+}
