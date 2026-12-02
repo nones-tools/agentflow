@@ -1,9 +1,11 @@
 # Opt-in server modules
 
 Modules add optional agent capability without changing ordinary AgentFlow runs.
-They are trusted programmatic definitions passed to `serve()` or
-`startServer({ modules })`; there is no runtime download, remote registry, CLI
-config discovery or global provider registration.
+They are trusted programmatic definitions passed to `serve()`,
+`startServer({ modules })` or the `modules` field of a trusted TS/JS config.
+The CLI package exposes the bundled factory at
+`@nones/agentflow/modules/beads`. Start the daemon with the intended config.
+There is no runtime download or provider-wide registration.
 
 ## Core interface
 

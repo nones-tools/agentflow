@@ -7,6 +7,11 @@ description: Author and operate local AgentFlow scripts in Bun JavaScript or Typ
 
 Use the `agentflow` command from `@nones/agentflow` and its local server. Run `agentflow --help` and consult [the authoring guide](references/authoring.md) before generating scripts. Bun loads TypeScript or JavaScript directly. The local server receives commands and persists their results.
 
+For a new project, use `agentflow init --dry-run` to preview files and
+`agentflow init` to scaffold the project. Read `.agentflow/AGENTS.md` and the
+project config before writing a workflow. Preserve existing project instructions
+and trust a generated TS or JS config after reviewing it.
+
 1. Choose an existing OpenCode profile with `agentflow providers` and run `agentflow doctor --profile PROFILE`. Set model and permissions to the selected workspace's approved settings.
 2. To give agents Beads access, pass `modules: [createBeadsModule({ cwd })]` to `startServer` in a trusted server bootstrap. Add `write: true` to the module options when the assignment requires agents to update the board. Module instructions and guards attach per native session. Omit the module for runs that do not need Beads.
 3. Build each agent's prompt around the concrete assignment, permitted directory, owned files, expected output and acceptance checks. Use separate worktrees for agents that edit overlapping code.
@@ -31,6 +36,12 @@ workflow by starting separate runs from one Bun script. Use a goal strategy
 inside the worker wave to give each agent its own completion criterion. Pass
 only the task and the evidence it needs. Keep gateway profiles, credential
 references and model IDs in the user's configuration.
+
+Use `goalAgent(input)` from `@nones/agentflow-strategy-goal` for a goal within
+a wave. If the project config provides `subagents`, use the appropriate
+`preset` on the agent spec. `agentDefaults` applies to all agents and script
+fields override inherited settings. Read results from the typed `run.agents`
+snapshots; a result may be absent until the agent has run.
 
 When AIRun and OpenCode Go are both configured, use separate OpenCode profiles.
 Pick a profile per agent based on the task, tool requirements and where its

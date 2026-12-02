@@ -1,42 +1,63 @@
 import type { FlowFacade, RunRequest, RunSnapshot } from "@nones/agentflow";
-import { goalStrategy, parseGoalReply } from "@nones/agentflow-strategy-goal";
+import { goalAgent, parseGoalReply } from "@nones/agentflow-strategy-goal";
 
 const orchestrator = Bun.env.AGENTFLOW_ORCHESTRATOR_PROFILE ?? "orchestrator";
 const worker = Bun.env.AGENTFLOW_WORKER_PROFILE ?? "worker";
-
-function id(run: RunSnapshot): string {
-  const value = run.id ?? run.runId;
-  if (!value) throw new Error("AgentFlow did not return a run ID");
-  return value;
-}
 
 async function complete(
   flow: FlowFacade,
   request: RunRequest,
 ): Promise<RunSnapshot> {
-  const runId = id(await flow.start(request));
-  await flow.seal(runId);
-  await flow.waitWave(runId, { timeoutMs: 10 * 60_000 });
-  const result = await flow.status(runId);
+  const run = await flow.start(request);
+  await flow.seal(run.id);
+  await flow.waitWave(run.id, { timeoutMs: 10 * 60_000 });
+  const result = await flow.status(run.id);
   if (result.status !== "completed") {
     throw new Error(
-      `Inspect ${runId} before continuing. Status is ${result.status}.`,
+      `Inspect ${run.id} before continuing. Status is ${result.status}.`,
     );
   }
   return result;
 }
 
 function replies(run: RunSnapshot): string[] {
-  const waves = run.waves as Array<{
-    agents: Array<{ result?: { text?: string } }>;
-  }>;
-  return waves.flatMap((wave) =>
+  return run.waves.flatMap((wave) =>
     wave.agents.map((agent) => {
-      if (typeof agent.result?.text !== "string")
-        throw new Error(`Missing agent output for ${id(run)}`);
-      return agent.result.text;
+      const text = agent.result?.text;
+      if (typeof text !== "string") {
+        throw new Error(`Missing agent output for ${run.id}`);
+      }
+      return text;
     }),
   );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isTask(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.trim() !== "" && value.length <= 500
+  );
+}
+
+function planTasks(evidence: unknown): string[] {
+  if (!isRecord(evidence)) {
+    throw new Error("Plan evidence must be an object");
+  }
+  const tasks = evidence.tasks;
+  if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > 3) {
+    throw new Error("Plan evidence must contain between one and three tasks");
+  }
+  const strings: string[] = [];
+  for (const task of tasks) {
+    if (!isTask(task)) {
+      throw new Error("Every planned task must be a non-empty string");
+    }
+    strings.push(task);
+  }
+  return strings;
 }
 
 export default async function nestedPipeline(flow: FlowFacade) {
@@ -56,19 +77,11 @@ export default async function nestedPipeline(flow: FlowFacade) {
       },
     },
   });
-  const { evidence } = parseGoalReply(replies(planning)[0]!);
-  const tasks = (evidence as { tasks?: unknown } | undefined)?.tasks;
-  if (
-    !Array.isArray(tasks) ||
-    tasks.length < 1 ||
-    tasks.length > 3 ||
-    tasks.some(
-      (task) =>
-        typeof task !== "string" || task.trim() === "" || task.length > 500,
-    )
-  ) {
-    throw new Error(`Invalid plan in ${id(planning)}`);
+  const planningReply = replies(planning)[0];
+  if (planningReply === undefined) {
+    throw new Error(`Missing plan in ${planning.id}`);
   }
+  const tasks = planTasks(parseGoalReply(planningReply).evidence);
 
   const workers = await complete(flow, {
     name: "opencode-review",
@@ -78,8 +91,8 @@ export default async function nestedPipeline(flow: FlowFacade) {
       waves: [
         {
           id: "reviews",
-          agents: tasks.map((task, index) => {
-            const goal = goalStrategy.compile({
+          agents: tasks.map((task, index) =>
+            goalAgent({
               goal: task,
               maxTurns: 4,
               agent: {
@@ -88,9 +101,8 @@ export default async function nestedPipeline(flow: FlowFacade) {
                 prompt:
                   "Inspect the repository in read-only mode. Report evidence with file paths and commands.",
               },
-            });
-            return goal.waves[0]!.agents[0]!;
-          }),
+            }),
+          ),
         },
       ],
     },
@@ -113,10 +125,15 @@ export default async function nestedPipeline(flow: FlowFacade) {
     },
   });
 
+  const report = replies(review)[0];
+  if (report === undefined) {
+    throw new Error(`Missing report in ${review.id}`);
+  }
+
   return {
-    planRun: id(planning),
-    workflowRun: id(workers),
-    reviewRun: id(review),
-    report: replies(review)[0],
+    planRun: planning.id,
+    workflowRun: workers.id,
+    reviewRun: review.id,
+    report,
   };
 }

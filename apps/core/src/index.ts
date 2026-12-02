@@ -42,6 +42,7 @@ export type {
 } from "./inspection";
 
 export type {
+  AgentDefaults,
   AgentFlowModule,
   AgentFlowModuleOperation,
   AgentFlowModuleOperationContext,

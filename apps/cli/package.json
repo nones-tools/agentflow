@@ -25,6 +25,11 @@
       "import": "./src/compose.ts",
       "default": "./src/compose.ts"
     },
+    "./modules/beads": {
+      "types": "./src/beads-module.ts",
+      "import": "./src/beads-module.ts",
+      "default": "./src/beads-module.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [

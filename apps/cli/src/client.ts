@@ -1,3 +1,4 @@
+import type { Client as CoreClient } from "@nones/agentflow-core";
 import { CliError } from "./errors";
 import type { ClientLike } from "./types";
 
@@ -5,12 +6,25 @@ export interface ConnectClientOptions {
   socketPath: string;
 }
 
+const REQUIRED_CLIENT_METHODS = [
+  "start",
+  "runs",
+  "status",
+  "append",
+  "send",
+  "seal",
+  "cancel",
+  "resume",
+  "limits",
+  "output",
+] as const satisfies readonly (keyof CoreClient)[];
+
 export async function connectClient(
   options: ConnectClientOptions,
 ): Promise<ClientLike> {
-  let core: Record<string, unknown>;
+  let core: typeof import("@nones/agentflow-core");
   try {
-    core = (await import("@nones/agentflow-core")) as Record<string, unknown>;
+    core = await import("@nones/agentflow-core");
   } catch (error) {
     throw new CliError(
       `@nones/agentflow-core is not available: ${message(error)}`,
@@ -30,10 +44,8 @@ export async function connectClient(
 
   try {
     const client = await createClient({ socketPath: options.socketPath });
-    if (!client || typeof client !== "object") {
-      throw new Error("createClient returned no client");
-    }
-    return client as ClientLike;
+    assertClientLike(client);
+    return client;
   } catch (error) {
     if (error instanceof CliError) throw error;
     throw new CliError(
@@ -43,6 +55,24 @@ export async function connectClient(
         hint: "start it with `agentflow serve` or pass the correct --socket",
       },
     );
+  }
+}
+
+/**
+ * Validate the core client surface before the rest of the CLI relies on it.
+ * Snapshot shapes are validated separately by the flow facade.
+ */
+function assertClientLike(client: CoreClient): void {
+  for (const method of REQUIRED_CLIENT_METHODS) {
+    if (typeof client[method] !== "function") {
+      throw new CliError(
+        `@nones/agentflow-core client does not implement ${method}()`,
+        {
+          code: "RUNTIME",
+          hint: "install matching @nones/agentflow-core and @nones/agentflow versions",
+        },
+      );
+    }
   }
 }
 

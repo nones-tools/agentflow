@@ -2,10 +2,13 @@
 
 Put your script in a trusted local project. Use either `.ts` or `.js`. Ask the installed CLI for its help and use the repository examples that match the installed version.
 
-Start the server with the intended profile configuration.
+From a project directory, set up and start the server with the intended
+profile configuration.
 
 ```sh
-agentflow serve --config ~/.config/agentflow/config.json
+agentflow init --format ts
+agentflow config trust ./agentflow.ts
+agentflow serve
 ```
 
 A server bootstrap script can import `serve` from `@nones/agentflow-core`, pass the configured profile and adapter, register the needed strategies, and keep the returned server alive while awaited. Use the CLI for the standard OpenCode profile and standard strategy registry.
@@ -13,7 +16,7 @@ A server bootstrap script can import `serve` from `@nones/agentflow-core`, pass 
 Optional modules are programmatic and off by default. Pass `modules` to `startServer`/`serve` only for an assignment that explicitly needs them. The bundled Beads module is read-only unless `write: true` is deliberate; its instructions and native guards apply only to agents in that server's sessions.
 
 ```ts
-import { createBeadsModule } from "@nones/agentflow-beads";
+import { createBeadsModule } from "@nones/agentflow/modules/beads";
 import { startServer } from "@nones/agentflow/server";
 
 await startServer({
@@ -51,6 +54,19 @@ profiles. Profile paths override them. An agent's script settings may
 replace either list independently. An empty list clears that inherited
 setting. Config paths are relative to the config file and script paths
 are relative to the agent's working directory.
+
+Config defaults can also target agents. `agentDefaults` applies to every agent
+and named `subagents` presets apply when an agent sets `preset` explicitly.
+Precedence is explicit agent fields, then the named preset, then
+`agentDefaults`. Each layer may set `profile`, `model` and `settings`
+(including `skillDirectories` and `contextFiles`). The selected profile model
+still wins over a generic `agentDefaults` model. The daemon resolves these
+defaults before it persists an agent spec, so a later config change is not
+retroactively applied to existing work.
+
+Use `agentDefaults` for shared session settings and `subagents` for named
+presets. An agent's `preset: "reviewer"` selects the `reviewer` entry. Explicit
+agent settings take precedence. JSON, JS and TS all support the same data fields.
 
 Treat context files as content shared with the selected provider. Specify
 only files the provider should see. Give orchestrators bounded task lists

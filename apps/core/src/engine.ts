@@ -32,6 +32,7 @@ import {
 } from "./store";
 import type { PlanStepRow } from "./store";
 import type {
+  AgentDefaults,
   AgentResultSnapshot,
   AgentSpec,
   AmendPreview,
@@ -83,8 +84,11 @@ import type {
   WaveStatus,
 } from "./types";
 import {
+  applyAgentDefaults,
   handlerKey,
   validateAdapters,
+  validateAgentDefaults,
+  validateAgentDefaultsMap,
   validateHandlers,
   validateProfiles,
   validateRunPlan,
@@ -307,14 +311,18 @@ function derivePlanMetadata(
 
 /**
  * Semantics of one step that must match before a retained result is reused.
- * Model is deliberately excluded for pending work only: an amendment may
- * retarget a pending step's model, but completed results keep their original.
+ * It hashes the *effective* spec together with the same profile ID and that
+ * profile's configured model, so changing a default or the profile model
+ * invalidates a previously completed result.
  */
-function stepSemantics(spec: AgentSpec, profileId: string): string {
+function stepSemantics(spec: AgentSpec, profile: Profile): string {
   return digest("step-semantics", {
     prompt: spec.prompt,
     cwd: spec.cwd,
-    profile: profileId,
+    profile: profile.id,
+    profileModel: profile.model ?? profile.settings.model ?? null,
+    model: spec.model ?? null,
+    settings: spec.settings ?? null,
     strategy: spec.strategy ?? null,
     input: spec.strategyInput ?? null,
   });
@@ -613,6 +621,8 @@ export class EngineImpl implements Engine {
   private readonly quota: QuotaManager;
   private readonly profiles: Map<string, Profile>;
   private readonly defaultProfile?: string;
+  private readonly agentDefaults?: AgentDefaults;
+  private readonly subagents: Record<string, AgentDefaults>;
   private readonly adapters: Map<string, ProviderAdapter>;
   private readonly strategies: Map<string, Strategy>;
   private readonly modules: ModuleBroker;
@@ -709,6 +719,31 @@ export class EngineImpl implements Engine {
         "validation",
         `default profile ${this.defaultProfile} is not configured`,
       );
+    }
+    this.agentDefaults = validateAgentDefaults(
+      options.agentDefaults,
+      "agentDefaults",
+    );
+    this.subagents = validateAgentDefaultsMap(options.subagents, "subagents");
+    if (
+      this.agentDefaults?.profile !== undefined &&
+      !this.profiles.has(this.agentDefaults.profile)
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        `agentDefaults selects profile ${this.agentDefaults.profile}, which is not configured`,
+      );
+    }
+    for (const [name, defaults] of Object.entries(this.subagents)) {
+      if (
+        defaults.profile !== undefined &&
+        !this.profiles.has(defaults.profile)
+      ) {
+        throw new AgentFlowError(
+          "validation",
+          `subagent preset ${name} selects profile ${defaults.profile}, which is not configured`,
+        );
+      }
     }
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
     this.strategies = new Map(
@@ -849,7 +884,7 @@ export class EngineImpl implements Engine {
           this.store.insertAgent(runId, {
             id: spec.id,
             waveId: wave.id,
-            specJson: toJson(spec),
+            specJson: toJson(match.spec),
             profileId: match.profileId,
             profileJson: toJson(match.profile),
             adapter: match.adapter,
@@ -862,7 +897,7 @@ export class EngineImpl implements Engine {
             createdAt: now,
             stepKey: spec.id,
             stepKind: "agent",
-            semanticsDigest: stepSemantics(spec, match.profileId),
+            semanticsDigest: stepSemantics(match.spec, match.profile),
           });
         }
       }
@@ -1052,7 +1087,7 @@ export class EngineImpl implements Engine {
           this.store.insertAgent(id, {
             id: spec.id,
             waveId: entry.wave.id,
-            specJson: toJson(spec),
+            specJson: toJson(match.spec),
             profileId: match.profileId,
             profileJson: toJson(match.profile),
             adapter: match.adapter,
@@ -1063,6 +1098,9 @@ export class EngineImpl implements Engine {
                 : toJson(spec.strategyInput),
             status: "pending",
             createdAt: now,
+            stepKey: spec.id,
+            stepKind: "agent",
+            semanticsDigest: stepSemantics(match.spec, match.profile),
           });
         }
         this.store.emit({
@@ -1752,8 +1790,23 @@ export class EngineImpl implements Engine {
     const plan = validateRunPlan(strategy.compile(request.input));
     const meta = derivePlanMetadata(plan, strategy);
     const planDigest = digest("plan", plan);
-    const diff = this.diffPlan(run.id, plan, meta);
-    const reusable = this.retainedResults(run.id, plan, meta);
+    const runProfile =
+      run.profile_json === null
+        ? this.profileFor()
+        : fromJson<Profile>(run.profile_json, this.profileFor());
+    const resolved: ResolvedAgent[] = [];
+    for (const wave of plan.waves) {
+      for (const spec of wave.agents) {
+        resolved.push(this.resolveAgent(spec, runProfile, strategy));
+      }
+    }
+    const resolvedById = new Map(
+      resolved.map((entry) => [entry.spec.id, entry]),
+    );
+    // Reuse and diff are decided from the same effective specs that admission
+    // persists, so changing a default cannot retain a stale result.
+    const diff = this.diffPlan(run.id, plan, meta, resolvedById);
+    const reusable = this.retainedResults(run.id, plan, meta, resolvedById);
     const reused = reusable.map((entry) => entry.agentId);
     const invalidated = diff
       .filter(
@@ -1810,16 +1863,6 @@ export class EngineImpl implements Engine {
     if (this.store.hasRun(successorId)) {
       throw new AgentFlowError("conflict", `run ${successorId} already exists`);
     }
-    const runProfile =
-      run.profile_json === null
-        ? this.profileFor()
-        : fromJson<Profile>(run.profile_json, this.profileFor());
-    const resolved: ResolvedAgent[] = [];
-    for (const wave of plan.waves) {
-      for (const spec of wave.agents) {
-        resolved.push(this.resolveAgent(spec, runProfile, strategy));
-      }
-    }
     const reusableById = new Map(
       reusable.map((entry) => [entry.agentId, entry]),
     );
@@ -1862,7 +1905,7 @@ export class EngineImpl implements Engine {
           this.store.insertAgent(successorId, {
             id: spec.id,
             waveId: wave.id,
-            specJson: toJson(spec),
+            specJson: toJson(match.spec),
             profileId: match.profileId,
             profileJson: toJson(match.profile),
             adapter: match.adapter,
@@ -1875,7 +1918,7 @@ export class EngineImpl implements Engine {
             createdAt: now,
             stepKey: spec.id,
             stepKind: "agent",
-            semanticsDigest: stepSemantics(spec, match.profileId),
+            semanticsDigest: stepSemantics(match.spec, match.profile),
           });
           if (carried !== undefined) {
             this.store.updateAgent(successorId, spec.id, {
@@ -4226,6 +4269,7 @@ export class EngineImpl implements Engine {
     runId: string,
     plan: RunPlan,
     meta: RunPlanMetadata,
+    resolvedById: ReadonlyMap<string, ResolvedAgent>,
   ): Array<{
     agentId: string;
     sessionId: string | null;
@@ -4242,10 +4286,18 @@ export class EngineImpl implements Engine {
         if (step === undefined) continue;
         const source = this.store.getAgentRow(runId, spec.id);
         if (source === undefined || source.status !== "succeeded") continue;
-        const profileId = spec.profile ?? source.profile_id;
+        const resolved = resolvedById.get(spec.id);
+        const effective = resolved?.spec ?? spec;
+        const profile =
+          resolved?.profile ??
+          fromJson<Profile>(source.profile_json, {
+            id: source.profile_id,
+            adapter: source.adapter,
+            settings: {},
+          });
         if (
           source.semantics_digest !== null &&
-          source.semantics_digest !== stepSemantics(spec, profileId)
+          source.semantics_digest !== stepSemantics(effective, profile)
         ) {
           continue;
         }
@@ -4267,6 +4319,7 @@ export class EngineImpl implements Engine {
     runId: string,
     plan: RunPlan,
     meta: RunPlanMetadata,
+    resolvedById: ReadonlyMap<string, ResolvedAgent>,
   ): PlanDiffEntry[] {
     const diff: PlanDiffEntry[] = [];
     const existingWaves = new Map(
@@ -4297,7 +4350,16 @@ export class EngineImpl implements Engine {
           });
           continue;
         }
-        const semantic = stepSemantics(spec, spec.profile ?? agent.profile_id);
+        const resolved = resolvedById.get(spec.id);
+        const effective = resolved?.spec ?? spec;
+        const profile =
+          resolved?.profile ??
+          fromJson<Profile>(agent.profile_json, {
+            id: agent.profile_id,
+            adapter: agent.adapter,
+            settings: {},
+          });
+        const semantic = stepSemantics(effective, profile);
         const keep =
           agent.status === "succeeded" &&
           (agent.semantics_digest === null ||
@@ -4405,12 +4467,24 @@ export class EngineImpl implements Engine {
     runProfile: Profile,
     runStrategy: Strategy,
   ): ResolvedAgent {
+    // Apply configured defaults once, before persistence. The stored spec is
+    // the effective one, so startup recovery never reapplies them.
+    const effective = applyAgentDefaults(spec, {
+      ...(this.agentDefaults === undefined
+        ? {}
+        : { agentDefaults: this.agentDefaults }),
+      subagents: this.subagents,
+      profiles: this.profiles,
+      runProfile,
+    });
     const profile =
-      spec.profile === undefined ? runProfile : this.profiles.get(spec.profile);
+      effective.profile === undefined
+        ? runProfile
+        : this.profiles.get(effective.profile);
     if (profile === undefined) {
       throw new AgentFlowError(
         "validation",
-        `profile ${spec.profile} is not configured`,
+        `profile ${effective.profile} is not configured`,
       );
     }
     if (profile.adapter !== runProfile.adapter) {
@@ -4425,7 +4499,7 @@ export class EngineImpl implements Engine {
         },
       );
     }
-    const strategyId = spec.strategy ?? runStrategy.id;
+    const strategyId = effective.strategy ?? runStrategy.id;
     const strategy = this.strategies.get(strategyId);
     if (strategy === undefined) {
       throw new AgentFlowError(
@@ -4435,7 +4509,7 @@ export class EngineImpl implements Engine {
     }
     this.quota.ensure(profile);
     return {
-      spec,
+      spec: effective,
       profile,
       profileId: profile.id,
       adapter: profile.adapter,

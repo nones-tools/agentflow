@@ -15,6 +15,7 @@
       "@nones/agentflow": ["./apps/cli/src/index.ts"],
       "@nones/agentflow/cli": ["./apps/cli/src/cli.ts"],
       "@nones/agentflow/server": ["./apps/cli/src/compose.ts"],
+      "@nones/agentflow/modules/beads": ["./apps/cli/src/beads-module.ts"],
       "@nones/agentflow-core": ["./apps/core/src/index.ts"],
       "@nones/agentflow-core/types": ["./apps/core/src/types.ts"],
       "@nones/agentflow-codex": ["./providers/codex/src/index.ts"],

@@ -1,5 +1,7 @@
 # AgentFlow
 
+![AgentFlow by Nones Tools](assets/brand/banner-agentflow.png)
+
 AgentFlow is a local Bun/TypeScript control plane for running validated
 multi-agent plans against a local provider adapter. The npm package
 `@nones/agentflow` provides the `agentflow` command.
@@ -25,6 +27,7 @@ argument parsing.
 
 ## Documentation
 
+- [Agent and project guide](docs/agents.md)
 - [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
 - [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates.
 - [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.

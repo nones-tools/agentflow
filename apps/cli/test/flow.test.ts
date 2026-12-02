@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createFlow } from "../src/flow";
-import { TimeoutError, UsageError } from "../src/errors";
-import type { ClientLike, Writer } from "../src/types";
+import { CliError, TimeoutError, UsageError } from "../src/errors";
+import type {
+  AgentSnapshot,
+  ClientLike,
+  RunSnapshot,
+  WaveSnapshot,
+  Writer,
+} from "../src/types";
 
 function collector(): Writer & { text: string } {
   return {
@@ -74,7 +80,12 @@ describe("flow facade", () => {
     });
     const flow = createFlow(client, { sleep: async () => undefined });
     const wave = await flow.waitWave("r", "w", { timeoutMs: 1000, pollMs: 1 });
-    expect(wave).toEqual({ id: "w", status: "completed" });
+    expect(wave).toEqual({
+      id: "w",
+      index: 0,
+      status: "completed",
+      agents: [],
+    });
   });
 
   test("waitWave times out with a TIMEOUT error", async () => {
@@ -131,6 +142,43 @@ describe("flow facade", () => {
     ]);
   });
 
+  test("append accepts canonical AgentSpec fields such as preset", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+    await flow.append("r", [
+      {
+        id: "w",
+        agents: [
+          {
+            id: "a",
+            prompt: "work",
+            cwd: "/tmp",
+            preset: "reviewer",
+          },
+        ],
+      },
+    ]);
+    expect(client.calls[0]).toEqual([
+      "append",
+      "r",
+      {
+        waves: [
+          {
+            id: "w",
+            agents: [
+              {
+                id: "a",
+                prompt: "work",
+                cwd: "/tmp",
+                preset: "reviewer",
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+  });
+
   test("output routes selected artifact bytes to a writer", async () => {
     const client = fakeClient();
     const flow = createFlow(client);
@@ -138,5 +186,138 @@ describe("flow facade", () => {
     const normalized = await flow.output("r", "a", { stdout });
     expect(stdout.text).toBe("artifact");
     expect(normalized).toEqual({ type: "text", value: "artifact" });
+  });
+
+  test("start normalizes legacy aliases into a canonical snapshot", async () => {
+    const client = fakeClient();
+    client.start = async () => ({
+      runId: "legacy-run",
+      state: "succeeded",
+      waves: {
+        inspect: {
+          state: "done",
+          agents: [
+            {
+              agentId: "worker",
+              state: "success",
+              turns: 2,
+              strategy: "agent",
+              adapter: "opencode",
+              prompt: "work",
+              result: { status: "succeeded", text: "ok" },
+            },
+          ],
+        },
+      },
+    });
+    const flow = createFlow(client);
+
+    const snapshot: RunSnapshot = await flow.start({
+      strategy: "agent",
+      input: {},
+    });
+    expect(snapshot.id).toBe("legacy-run");
+    expect(snapshot.status).toBe("completed");
+    expect(snapshot.runId).toBe("legacy-run");
+    expect(snapshot.state).toBe("completed");
+    expect(snapshot.waves).toEqual([
+      {
+        id: "inspect",
+        index: 0,
+        status: "completed",
+        agents: [
+          {
+            id: "worker",
+            waveId: "inspect",
+            status: "succeeded",
+            turns: 2,
+            strategy: "agent",
+            adapter: "opencode",
+            prompt: "work",
+            result: { status: "succeeded", text: "ok" },
+          },
+        ],
+      },
+    ]);
+    const agents: AgentSnapshot[] = snapshot.agents;
+    expect(agents).toHaveLength(1);
+  });
+
+  test("status exposes exact canonical wave and agent types", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+
+    const snapshot: RunSnapshot = await flow.status("run-1");
+    const waves: WaveSnapshot[] = snapshot.waves;
+    const agents: AgentSnapshot[] = snapshot.agents;
+    expect(waves).toEqual([]);
+    expect(agents).toEqual([]);
+    expect(snapshot.strategy).toBe("");
+    expect(snapshot.adapter).toBe("");
+    expect(snapshot.sealed).toBe(false);
+  });
+
+  test("waitWave returns the normalized wave and runs normalizes lists", async () => {
+    const client = fakeClient({
+      status: async () => ({
+        id: "r",
+        status: "running",
+        waves: [
+          {
+            id: "w",
+            status: "done",
+            agents: [
+              {
+                id: "a",
+                status: "success",
+                turns: 1,
+                strategy: "agent",
+                adapter: "opencode",
+                prompt: "p",
+              },
+            ],
+          },
+        ],
+      }),
+      runs: async () => ({
+        runs: [
+          {
+            runId: "r",
+            state: "running",
+            waves: [],
+          },
+        ],
+      }),
+    });
+    const flow = createFlow(client);
+
+    const wave = await flow.waitWave("r", "w");
+    expect(wave).toEqual({
+      id: "w",
+      index: 0,
+      status: "completed",
+      agents: [
+        {
+          id: "a",
+          waveId: "w",
+          status: "succeeded",
+          turns: 1,
+          strategy: "agent",
+          adapter: "opencode",
+          prompt: "p",
+        },
+      ],
+    });
+
+    const runs: RunSnapshot[] = await flow.runs();
+    expect(runs.map((run) => run.id)).toEqual(["r"]);
+  });
+
+  test("rejects a snapshot without an id at the wire boundary", async () => {
+    const client = fakeClient({
+      status: async () => ({ status: "running", waves: [] }),
+    });
+    const flow = createFlow(client);
+    await expect(flow.status("r")).rejects.toBeInstanceOf(CliError);
   });
 });

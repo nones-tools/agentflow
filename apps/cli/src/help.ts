@@ -48,7 +48,7 @@ const COMMAND_GROUPS: readonly {
   },
   {
     title: "Project and distribution",
-    names: ["config", "state", "workflow", "skill", "update"],
+    names: ["config", "init", "state", "workflow", "skill", "update"],
   },
   {
     title: "Diagnostics",

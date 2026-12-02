@@ -3,6 +3,7 @@ import {
   GOAL_PROTOCOL_END,
   GOAL_PROTOCOL_MARKER,
   buildGoalPrompt,
+  goalAgent,
   goalStrategy,
   parseGoalReply,
 } from "../src/index";
@@ -44,6 +45,60 @@ function context(
     ...overrides,
   } as any;
 }
+
+describe("goalAgent", () => {
+  test("builds the same normalized agent as the standalone strategy", () => {
+    const input = {
+      ...baseInput,
+      maxTurns: 3,
+      timeoutMs: 5000,
+      verifier: { name: "tests", evidence: { command: "bun test" } },
+      agent: {
+        ...baseInput.agent,
+        profile: "local",
+        preset: "reviewer",
+        model: "provider/model",
+        settings: { mode: "read-only" },
+      },
+    };
+
+    const spec = goalAgent(input);
+    expect(spec).toEqual(goalStrategy.compile(input).waves[0]!.agents[0]);
+    expect(spec.preset).toBe("reviewer");
+    expect(spec.strategy).toBe("goal");
+    expect(spec.strategyInput).toEqual({
+      goal: "Ship the feature",
+      maxTurns: 3,
+      timeoutMs: 5000,
+      verifier: { name: "tests", evidence: { command: "bun test" } },
+    });
+    expect(spec.prompt.trimEnd().endsWith(GOAL_PROTOCOL_END)).toBe(true);
+  });
+
+  test("rejects invalid input with the same normalization errors", () => {
+    expect(() => goalAgent(null as never)).toThrow(
+      /goal strategy input: must be a plain object/,
+    );
+    expect(() => goalAgent({ ...baseInput, goal: "   " } as never)).toThrow(
+      /goal: must not be empty/,
+    );
+    expect(() => goalAgent({ ...baseInput, extra: true } as never)).toThrow(
+      /extra/,
+    );
+  });
+
+  test("returns a fresh serializable agent", () => {
+    const input = {
+      ...baseInput,
+      verifier: { name: "tests", evidence: { command: "bun test" } },
+      agent: { ...baseInput.agent, settings: { nested: { value: 1 } } },
+    };
+    const spec = goalAgent(input);
+    (spec.settings as { nested: { value: number } }).nested.value = 2;
+    expect(input.agent.settings.nested.value).toBe(1);
+    expect(() => JSON.stringify(spec)).not.toThrow();
+  });
+});
 
 describe("goalStrategy.compile", () => {
   test("declares the goal strategy and single adapter", () => {

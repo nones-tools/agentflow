@@ -1,9 +1,9 @@
-# AgentFlow v0.1
+# AgentFlow specification
 
 The next workflow operations contracts are in
 [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md).
 
-Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, an OpenCode adapter, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
+Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, OpenCode and Codex adapters, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
 
 ## Structure
 
@@ -11,6 +11,7 @@ Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/J
 - `apps/cli`: `agentflow` binary, trusted TS/JS script loader, config, adapter and strategy composition.
 - `strategy/{agent,workflow,goal}`: strategy implementations and reusable Agent builder.
 - `providers/opencode`: OpenCode v2 local service and profile adapter.
+- `providers/codex`: local Codex CLI and app-server adapter.
 - `modules/beads`: optional Beads module and local board SDK.
 - `skills/`: installable agent instructions for workflow authoring, Beads and custom modules.
 
@@ -41,6 +42,11 @@ Opt-in server modules are trusted programmatic definitions passed to `serve` or 
 Declared outputs support JSON/text and files. Reject missing/invalid required artifacts, including configured schema mismatches, and prevent output file traversal and symlink escape. Status and diagnostics stay separate from selected artifact stdout. Output does not go green solely from provider process success.
 
 ## CLI and acceptance
+
+`agentflow init [directory]` scaffolds a project config, starter workflow and
+agent guide. The command accepts TS, JS and JSON formats and provides a dry run.
+Initialization preserves an existing config and appends a marked link to an
+existing `AGENTS.md` only once. See [the agent guide](docs/agents.md).
 
 Commands: `serve`, `run <.ts|.js>`, `runs`, `status`, `watch`, `attach`, `append`, `send`, `seal`, `cancel`, `resume`, `providers`, `doctor`, `limits`, `board`, `output`. Provide help, examples and documented exit codes. Package and install the CLI, core and adapter after the initial npm publication. Install user skills per agent, and update every affected skill in the same change as a public API change.
 

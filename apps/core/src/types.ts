@@ -19,6 +19,20 @@ export interface Profile {
   startsPerSecond?: number;
 }
 
+/**
+ * Server-side defaults for one agent. The daemon merges these before an agent
+ * is admitted, so `skillDirectories` and `contextFiles` inside `settings` are
+ * applied exactly like values an agent declared in its script.
+ *
+ * Precedence: explicit agent script fields, then the named preset selected by
+ * `AgentSpec.preset`, then the global `agentDefaults`.
+ */
+export interface AgentDefaults {
+  profile?: string;
+  model?: string;
+  settings?: Record<string, unknown>;
+}
+
 export interface AgentSpec {
   id: string;
   prompt: string;
@@ -26,6 +40,11 @@ export interface AgentSpec {
   profile?: string;
   model?: string;
   settings?: Record<string, unknown>;
+  /**
+   * Name of a configured subagent preset. Presets are never inferred; an agent
+   * opts in explicitly and an unknown name is rejected before admission.
+   */
+  preset?: string;
   strategy?: string;
   strategyInput?: unknown;
 }
@@ -759,6 +778,16 @@ export interface EngineOptions {
   quota?: QuotaOptions;
   /** Trusted opt-in modules. Omitted or empty means no module surface at all. */
   modules?: AgentFlowModule[];
+  /**
+   * Defaults applied by the daemon to every admitted agent before its effective
+   * spec is persisted. Omitted means no defaults.
+   */
+  agentDefaults?: AgentDefaults;
+  /**
+   * Named subagent presets, selected explicitly by `AgentSpec.preset`. Applied
+   * after `agentDefaults` and before the agent's own fields.
+   */
+  subagents?: Record<string, AgentDefaults>;
   /**
    * Optional lifetime module call cap per agent. Omitted means unlimited.
    * A configured cap still pauses visibly when reached.

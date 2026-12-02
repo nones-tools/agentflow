@@ -586,7 +586,18 @@ export function mergeConfigLayers(
       layerBaseDir(layer.source, options),
     );
     for (const [key, entry] of Object.entries(value)) {
-      if (key !== "profiles") merged[key] = entry;
+      if (key !== "profiles") {
+        if (key === "__proto__") continue;
+        if (key === "agentDefaults") {
+          merged[key] = mergeAgentDefaults(merged[key], entry);
+          continue;
+        }
+        if (key === "subagents") {
+          merged[key] = mergeSubagentPresets(merged[key], entry);
+          continue;
+        }
+        merged[key] = entry;
+      }
     }
     const current = isPlainObject(merged.profiles) ? merged.profiles : {};
     const incoming = isPlainObject(value.profiles) ? value.profiles : {};
@@ -653,6 +664,78 @@ function resolveLayerPaths(
       profiles[id] = profile;
     }
     result.profiles = profiles;
+  }
+  if (isPlainObject(result.agentDefaults)) {
+    result.agentDefaults = resolveDefaultsPaths(result.agentDefaults, baseDir);
+  }
+  if (isPlainObject(result.subagents)) {
+    const presets: Record<string, unknown> = {};
+    for (const [name, raw] of Object.entries(result.subagents)) {
+      presets[name] = isPlainObject(raw)
+        ? resolveDefaultsPaths(raw, baseDir)
+        : raw;
+    }
+    result.subagents = presets;
+  }
+  return result;
+}
+
+/** Agent defaults carry their own path lists, both inline and in `settings`. */
+function resolveDefaultsPaths(
+  defaults: Record<string, unknown>,
+  baseDir: string,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...defaults };
+  resolvePathLists(result, baseDir);
+  if (isPlainObject(result.settings)) {
+    const settings = { ...result.settings };
+    resolvePathLists(settings, baseDir);
+    result.settings = settings;
+  }
+  return result;
+}
+
+/**
+ * Merge two `agentDefaults` values field by field; a later layer replaces only
+ * the fields it sets. Settings merge recursively so a project can add one path
+ * list without dropping the global one.
+ */
+function mergeAgentDefaults(base: unknown, incoming: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(incoming)) return incoming;
+  const result: Record<string, unknown> = { ...base, ...incoming };
+  if (isPlainObject(base.settings) && isPlainObject(incoming.settings)) {
+    result.settings = mergeSettings(base.settings, incoming.settings);
+  }
+  return result;
+}
+
+/** Merge named presets by name; a later layer overrides only the fields it sets. */
+function mergeSubagentPresets(base: unknown, incoming: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(incoming)) return incoming;
+  const result: Record<string, unknown> = { ...base };
+  for (const [name, value] of Object.entries(incoming)) {
+    // A preset must never mutate the merged map's prototype.
+    if (name === "__proto__") continue;
+    result[name] = Object.hasOwn(result, name)
+      ? mergeAgentDefaults(result[name], value)
+      : value;
+  }
+  return result;
+}
+
+function mergeSettings(
+  base: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === "__proto__") continue;
+    const current = result[key];
+    // Replace an object-form model as one value; never mix its fields.
+    result[key] =
+      key !== "model" && isPlainObject(current) && isPlainObject(value)
+        ? mergeSettings(current, value)
+        : value;
   }
   return result;
 }

@@ -1,17 +1,13 @@
 import type {
-  AgentSpec,
   RunPlan,
   Strategy,
   TurnContext,
   TurnDecision,
 } from "@nones/agentflow-core";
-import {
-  isRecord,
-  normalizeGoalInput,
-  normalizeGoalSettings,
-} from "./internal";
+import { buildGoalAgent } from "./agent";
+import { isRecord, normalizeGoalSettings } from "./internal";
 import { parseGoalReply } from "./parse";
-import { buildGoalPrompt, goalProtocolText, verifierName } from "./protocol";
+import { goalProtocolText, verifierName } from "./protocol";
 import type { GoalReply, GoalSettings, GoalVerifierConfig } from "./types";
 
 const WAVE_ID = "wave-1";
@@ -164,32 +160,8 @@ export const goalStrategy: Strategy = {
   id: "goal",
   singleAdapter: true,
   compile(input: unknown): RunPlan {
-    const goalInput = normalizeGoalInput(input);
-
-    const settings: GoalSettings = { goal: goalInput.goal };
-    if (goalInput.maxTurns !== undefined) {
-      settings.maxTurns = goalInput.maxTurns;
-    }
-    if (goalInput.timeoutMs !== undefined) {
-      settings.timeoutMs = goalInput.timeoutMs;
-    }
-    if (goalInput.verifier !== undefined) {
-      settings.verifier = goalInput.verifier;
-    }
-
-    const spec: AgentSpec = {
-      ...goalInput.agent,
-      prompt: buildGoalPrompt(
-        goalInput.agent.prompt,
-        goalInput.goal,
-        goalInput.verifier,
-      ),
-      strategy: "goal",
-      strategyInput: settings,
-    };
-
     return {
-      waves: [{ id: WAVE_ID, agents: [spec] }],
+      waves: [{ id: WAVE_ID, agents: [buildGoalAgent(input)] }],
     };
   },
 

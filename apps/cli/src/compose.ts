@@ -136,6 +136,8 @@ export async function startServer(
   const modules = options.modules ?? loaded.config.modules;
   const moduleCallLimit =
     options.moduleCallLimit ?? loaded.config.moduleCallLimit;
+  const agentDefaults = loaded.config.agentDefaults;
+  const subagents = loaded.config.subagents;
   const core = await importCore();
 
   const stateDir = resolveStateDir(loaded.config, {
@@ -169,6 +171,8 @@ export async function startServer(
     ...(handlers === undefined ? {} : { handlers }),
     ...(modules === undefined ? {} : { modules }),
     ...(moduleCallLimit === undefined ? {} : { moduleCallLimit }),
+    ...(agentDefaults === undefined ? {} : { agentDefaults }),
+    ...(subagents === undefined ? {} : { subagents }),
   });
 
   if (!server || typeof server !== "object") {

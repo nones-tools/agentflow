@@ -1,6 +1,7 @@
 import { AgentFlowError } from "./errors";
 import { assertSerializable, isPlainObject } from "./json";
 import type {
+  AgentDefaults,
   AgentSpec,
   ArtifactDeclaration,
   ArtifactType,
@@ -276,6 +277,10 @@ function validateAgent(
 
   const profile = optionalString(input.profile, `${path}.profile`);
   const model = optionalString(input.model, `${path}.model`);
+  const preset = optionalString(input.preset, `${path}.preset`);
+  if (preset !== undefined && preset.trim() === "") {
+    fail(`${path}.preset`, "must be a non-empty preset name");
+  }
   const strategy = optionalString(input.strategy, `${path}.strategy`);
   const settings = optionalSettings(input.settings, `${path}.settings`);
   let strategyInput: unknown;
@@ -295,9 +300,280 @@ function validateAgent(
     ...(profile === undefined ? {} : { profile }),
     ...(model === undefined ? {} : { model }),
     ...(settings === undefined ? {} : { settings }),
+    ...(preset === undefined ? {} : { preset }),
     ...(strategy === undefined ? {} : { strategy }),
     ...(strategyInput === undefined ? {} : { strategyInput }),
   };
+}
+
+const DEFAULT_PATH_KEYS = ["skillDirectories", "contextFiles"] as const;
+
+/**
+ * Validate one `AgentDefaults` value. Unknown fields are rejected: this shape
+ * only carries the three documented defaults, so a typo cannot silently do
+ * nothing on the server.
+ */
+export function validateAgentDefaults(
+  value: unknown,
+  path: string,
+): AgentDefaults | undefined {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) fail(path, "must be a plain object");
+  for (const key of Object.keys(value)) {
+    if (key !== "profile" && key !== "model" && key !== "settings") {
+      fail(`${path}.${key}`, "is not a supported agent default field");
+    }
+  }
+  const profile = optionalString(value.profile, `${path}.profile`);
+  if (profile !== undefined && profile.trim() === "") {
+    fail(`${path}.profile`, "must be a non-empty profile ID");
+  }
+  const model = optionalString(value.model, `${path}.model`);
+  if (model !== undefined && model.trim() === "") {
+    fail(`${path}.model`, "must be a non-empty model ID");
+  }
+  const settings = optionalSettings(value.settings, `${path}.settings`);
+  if (settings !== undefined) {
+    for (const key of DEFAULT_PATH_KEYS) {
+      const paths = settings[key];
+      if (
+        paths !== undefined &&
+        (!Array.isArray(paths) ||
+          paths.some(
+            (entry) => typeof entry !== "string" || entry.trim() === "",
+          ))
+      ) {
+        fail(`${path}.settings.${key}`, "must contain paths");
+      }
+    }
+  }
+  return {
+    ...(profile === undefined ? {} : { profile }),
+    ...(model === undefined ? {} : { model }),
+    ...(settings === undefined ? {} : { settings }),
+  };
+}
+
+/** Validate a named preset map (`subagents`). */
+export function validateAgentDefaultsMap(
+  value: unknown,
+  path: string,
+): Record<string, AgentDefaults> {
+  if (value === undefined) return {};
+  if (!isPlainObject(value)) {
+    fail(path, "must be an object keyed by preset name");
+  }
+  const result: Record<string, AgentDefaults> = {};
+  for (const [name, raw] of Object.entries(value)) {
+    if (name.trim() === "") {
+      fail(path, "preset names must be non-empty");
+    }
+    if (name === "__proto__") {
+      fail(`${path}.${name}`, "is not a valid preset name");
+    }
+    const defaults = validateAgentDefaults(raw, `${path}.${name}`);
+    if (defaults !== undefined) result[name] = defaults;
+  }
+  return result;
+}
+
+export interface ResolveAgentDefaultsOptions {
+  agentDefaults?: AgentDefaults;
+  subagents?: Record<string, AgentDefaults>;
+  profiles: ReadonlyMap<string, Profile>;
+  /** Profile selected for the run; the fallback when nothing names one. */
+  runProfile: Profile;
+}
+
+/**
+ * Resolve the effective spec for one agent without persisting anything.
+ *
+ * Precedence is explicit agent script fields, then the explicitly selected
+ * named preset, then `agentDefaults`. The model keeps that order and finally
+ * falls back to the configured profile model, so a profile's configured model
+ * always wins over a provider's generic default. An unknown preset or profile
+ * fails here, before admission.
+ */
+export function applyAgentDefaults(
+  spec: AgentSpec,
+  options: ResolveAgentDefaultsOptions,
+): AgentSpec {
+  const preset =
+    spec.preset === undefined
+      ? undefined
+      : presetByName(options.subagents, spec.preset);
+  if (spec.preset !== undefined && preset === undefined) {
+    const names = Object.keys(options.subagents ?? {}).sort();
+    fail(
+      `agent ${spec.id}`,
+      `preset "${spec.preset}" is not configured` +
+        (names.length === 0
+          ? "; no subagent presets are configured"
+          : `; configured presets: ${names.join(", ")}`),
+    );
+  }
+
+  const defaults = options.agentDefaults;
+  const profileId = spec.profile ?? preset?.profile ?? defaults?.profile;
+  const profile =
+    profileId === undefined
+      ? options.runProfile
+      : options.profiles.get(profileId);
+  if (profile === undefined) {
+    fail(`agent ${spec.id}`, `profile "${profileId}" is not configured`);
+  }
+
+  // Model priority: explicit agent (direct, then settings) > named preset >
+  // configured profile > generic agentDefaults. A profile model is not copied
+  // into the spec: the provider already resolves it, and object-form
+  // `settings.model` values must survive untouched.
+  const specModel = modelChoice(spec);
+  const presetModel = modelChoice(preset);
+  const profileModel = modelChoice(profile);
+  const defaultsModel = modelChoice(defaults);
+  let model: string | undefined;
+  let modelLayer: "spec" | "preset" | "profile" | "defaults" | "none";
+  if (specModel.present) {
+    modelLayer = "spec";
+  } else if (presetModel.present) {
+    modelLayer = "preset";
+    model = presetModel.value;
+  } else if (profileModel.present) {
+    modelLayer = "profile";
+  } else if (defaultsModel.present) {
+    modelLayer = "defaults";
+    model = defaultsModel.value;
+  } else {
+    modelLayer = "none";
+  }
+
+  // Keep each layer's `model` out of the settings merge, then attach only the
+  // winning settings form. Otherwise a generic `agentDefaults.settings.model`
+  // would look like an explicit agent setting and beat `profile.model` inside
+  // the provider.
+  const baseSettings = mergeSettings(
+    withoutSettingsModel(defaults?.settings),
+    withoutSettingsModel(preset?.settings),
+    withoutSettingsModel(spec?.settings),
+  );
+  const settingsModel = settingsModelEntry(spec.settings);
+  const winningSettingsModel = settingsModel.present
+    ? settingsModel
+    : modelLayer === "preset"
+      ? settingsModelEntry(preset?.settings)
+      : modelLayer === "defaults"
+        ? settingsModelEntry(defaults?.settings)
+        : { present: false as const };
+  const settings = winningSettingsModel.present
+    ? {
+        ...(baseSettings ?? {}),
+        model: winningSettingsModel.value,
+      }
+    : baseSettings;
+
+  return {
+    ...spec,
+    ...(profileId === undefined ? {} : { profile: profileId }),
+    ...(model === undefined ? {} : { model }),
+    ...(settings === undefined ||
+    (Object.keys(settings).length === 0 && spec.settings === undefined)
+      ? {}
+      : { settings }),
+  };
+}
+
+function withoutSettingsModel(
+  settings: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (settings === undefined || !Object.hasOwn(settings, "model")) {
+    return settings;
+  }
+  const { model: _model, ...rest } = settings;
+  return rest;
+}
+
+function settingsModelEntry(settings: Record<string, unknown> | undefined): {
+  present: boolean;
+  value?: unknown;
+} {
+  if (
+    settings === undefined ||
+    !Object.hasOwn(settings, "model") ||
+    settings.model === undefined
+  ) {
+    return { present: false };
+  }
+  return { present: true, value: settings.model };
+}
+
+function presetByName(
+  subagents: Record<string, AgentDefaults> | undefined,
+  name: string,
+): AgentDefaults | undefined {
+  if (subagents === undefined || !Object.hasOwn(subagents, name)) {
+    return undefined;
+  }
+  const value = subagents[name];
+  return isPlainObject(value) ? (value as AgentDefaults) : undefined;
+}
+
+interface ModelChoice {
+  /** True when this layer configures a model, even as an object reference. */
+  present: boolean;
+  /** The string form to copy, when this layer uses one. */
+  value?: string;
+}
+
+function modelChoice(
+  layer: { model?: unknown; settings?: Record<string, unknown> } | undefined,
+): ModelChoice {
+  if (layer === undefined) return { present: false };
+  const direct = modelValue(layer.model);
+  if (direct.present) return direct;
+  return modelValue(layer.settings?.model);
+}
+
+function modelValue(value: unknown): ModelChoice {
+  if (value === undefined || value === null || value === "") {
+    return { present: false };
+  }
+  if (typeof value === "string") {
+    return value.trim() === "" ? { present: false } : { present: true, value };
+  }
+  // Object-form references (for example OpenCode's providerID + model id) are
+  // valid; keep them in place instead of overriding them with a fallback.
+  return { present: true };
+}
+
+function mergeSettings(
+  ...layers: Array<Record<string, unknown> | undefined>
+): Record<string, unknown> | undefined {
+  let merged: Record<string, unknown> | undefined;
+  for (const layer of layers) {
+    if (layer === undefined) continue;
+    merged =
+      merged === undefined ? { ...layer } : mergePlainObjects(merged, layer);
+  }
+  return merged;
+}
+
+function mergePlainObjects(
+  base: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    // Never let a data key mutate the merged object's prototype.
+    if (key === "__proto__") continue;
+    const current = result[key];
+    // A model reference is a single value. Merge it one level only so an
+    // object-form model is replaced whole rather than mixed field by field.
+    result[key] =
+      key !== "model" && isPlainObject(current) && isPlainObject(value)
+        ? mergePlainObjects(current, value)
+        : value;
+  }
+  return result;
 }
 
 function validateArtifact(

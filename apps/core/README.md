@@ -1,5 +1,7 @@
 # `@nones/agentflow-core`
 
+![AgentFlow Core by Nones Tools](https://raw.githubusercontent.com/nones-tools/agentflow/main/assets/brand/banner-agentflow-core.png)
+
 AgentFlow's runtime contracts, durable store, scheduler, quota manager and local
 JSON-lines RPC server/client. Use it to embed the engine in a trusted Bun
 process or to run the owner-only Unix socket daemon that the `agentflow` CLI

@@ -1,4 +1,5 @@
 import type {
+  AgentDefaults,
   AgentFlowModule,
   PlanHandler,
   ProviderAdapter,
@@ -78,6 +79,8 @@ export interface ServerConfig {
   [key: string]: unknown;
 }
 
+export type { AgentDefaults } from "@nones/agentflow-core";
+
 export interface CliConfig {
   providers?: ProviderAdapter[];
   strategies?: Strategy[];
@@ -86,6 +89,10 @@ export interface CliConfig {
   moduleCallLimit?: number;
   skillDirectories?: string[];
   contextFiles?: string[];
+  /** Defaults applied by the server to every agent at admission. */
+  agentDefaults?: AgentDefaults;
+  /** Named subagent presets, selected explicitly by `preset` in a script. */
+  subagents?: Record<string, AgentDefaults>;
   profiles: Record<string, ConfigProfile>;
   defaultProfile?: StringReference;
   stateDir?: StringReference;
@@ -363,6 +370,19 @@ export function validateConfig(value: unknown, source = "<config>"): CliConfig {
     profiles[id] = validateProfile(id, rawProfile, source);
   }
 
+  const agentDefaults =
+    input.agentDefaults === undefined
+      ? undefined
+      : validateAgentDefaultsValue(
+          input.agentDefaults,
+          "agentDefaults",
+          source,
+        );
+  const subagents =
+    input.subagents === undefined
+      ? undefined
+      : validateSubagents(input.subagents, source);
+
   if (
     input.defaultProfile !== undefined &&
     !isStringReference(input.defaultProfile)
@@ -413,6 +433,8 @@ export function validateConfig(value: unknown, source = "<config>"): CliConfig {
 
   return {
     ...(input as CliConfig),
+    ...(agentDefaults === undefined ? {} : { agentDefaults }),
+    ...(subagents === undefined ? {} : { subagents }),
     profiles,
     ...(server ? { server } : {}),
   };
@@ -475,6 +497,99 @@ function validateProfile(
     );
   }
   return raw as ConfigProfile;
+}
+
+const AGENT_DEFAULT_FIELDS: ReadonlySet<string> = new Set([
+  "profile",
+  "model",
+  "settings",
+]);
+
+function validateAgentDefaultsValue(
+  value: unknown,
+  path: string,
+  source: string,
+): AgentDefaults {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`config ${source}: ${path} must be an object`);
+  }
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!AGENT_DEFAULT_FIELDS.has(key)) {
+      throw new ConfigError(
+        `config ${source}: ${path}.${key} is not a supported agent default field`,
+      );
+    }
+  }
+  for (const field of ["profile", "model"] as const) {
+    const entry = raw[field];
+    if (
+      entry !== undefined &&
+      (typeof entry !== "string" || entry.trim() === "")
+    ) {
+      throw new ConfigError(
+        `config ${source}: ${path}.${field} must be a non-empty string`,
+      );
+    }
+  }
+  let settings: Record<string, unknown> | undefined;
+  if (raw.settings !== undefined) {
+    if (
+      !raw.settings ||
+      typeof raw.settings !== "object" ||
+      Array.isArray(raw.settings)
+    ) {
+      throw new ConfigError(
+        `config ${source}: ${path}.settings must be an object`,
+      );
+    }
+    settings = raw.settings as Record<string, unknown>;
+    for (const key of ["skillDirectories", "contextFiles"] as const) {
+      const paths = settings[key];
+      if (
+        paths !== undefined &&
+        (!Array.isArray(paths) ||
+          paths.some(
+            (entry) => typeof entry !== "string" || entry.trim() === "",
+          ))
+      ) {
+        throw new ConfigError(
+          `config ${source}: ${path}.settings.${key} must contain paths`,
+        );
+      }
+    }
+  }
+  return {
+    ...(typeof raw.profile === "string" ? { profile: raw.profile } : {}),
+    ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(settings === undefined ? {} : { settings }),
+  };
+}
+
+function validateSubagents(
+  value: unknown,
+  source: string,
+): Record<string, AgentDefaults> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(
+      `config ${source}: "subagents" must be an object keyed by preset name`,
+    );
+  }
+  const result: Record<string, AgentDefaults> = {};
+  for (const [name, raw] of Object.entries(value)) {
+    if (name.trim() === "") {
+      throw new ConfigError(
+        `config ${source}: "subagents" preset names must be non-empty`,
+      );
+    }
+    if (name === "__proto__") {
+      throw new ConfigError(
+        `config ${source}: "subagents" preset name ${name} is not valid`,
+      );
+    }
+    result[name] = validateAgentDefaultsValue(raw, `subagents.${name}`, source);
+  }
+  return result;
 }
 
 export function resolveStringReference(

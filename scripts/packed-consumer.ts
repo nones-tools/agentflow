@@ -257,6 +257,12 @@ async function smokeGlobalCli(
   const output = await launch(["--version"]);
   if (output.trim() !== `agentflow ${version}`)
     throw new Error("Unexpected globally installed CLI version");
+  await launch(["init", "scaffold", "--format", "json"]);
+  for (const file of ["agentflow.json", "AGENTS.md", ".agentflow/AGENTS.md"]) {
+    if (!(await Bun.file(`${directory}/scaffold/${file}`).exists())) {
+      throw new Error(`Global CLI init did not scaffold ${file}`);
+    }
+  }
   for (const [target, home] of [
     ["opencode", opencode],
     ["codex", codex],
@@ -332,14 +338,28 @@ async function smokeCli(
   }
 
   await Bun.write(
+    `${directory}/agentflow.ts`,
+    `
+import { defineConfig } from "@nones/agentflow";
+import { createBeadsModule } from "@nones/agentflow/modules/beads";
+export default defineConfig({
+  defaultProfile: "smoke",
+  profiles: { smoke: { adapter: "opencode", endpoint: "http://127.0.0.1:9" } },
+  modules: [createBeadsModule({ cwd: import.meta.dir })],
+});
+`,
+  );
+  await bun(
+    ["--no-env-file", bin, "config", "trust", "./agentflow.ts"],
+    directory,
+    env,
+    AbortSignal.timeout(30_000),
+  );
+  await Bun.write(
     `${directory}/server.ts`,
     `
 import { startServer } from "@nones/agentflow/server";
 const handle = await startServer({
-  config: {
-    defaultProfile: "smoke",
-    profiles: { smoke: { adapter: "opencode", endpoint: "http://127.0.0.1:9" } },
-  },
   stateDir: "./state",
   socketPath: process.cwd() + "/s.sock",
 });

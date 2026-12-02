@@ -492,6 +492,27 @@ export const COMMANDS: readonly CommandDefinition[] = [
     ],
   },
   {
+    name: "init",
+    summary:
+      "Initialize a standalone project with a config, starter workflow and agent guide.",
+    usage: "agentflow init [directory] [--format ts|js|json] [--dry-run]",
+    options_: [{ name: "format", value: true }, { name: "dry-run" }],
+    options: [
+      option("--format <name>     config format: ts (default), js or json"),
+      option("--dry-run           print the file plan and write nothing"),
+    ],
+    examples: [
+      "agentflow init",
+      "agentflow init ./new-project --format js",
+      "agentflow init --dry-run",
+    ],
+    notes: [
+      "Existing config and AGENTS.md instructions are preserved; rerunning is idempotent.",
+      "The target must be the current directory or below it; symbolic links are refused.",
+      "init never executes project config, starts a daemon, installs packages or fetches anything.",
+    ],
+  },
+  {
     name: "skill",
     summary: "List packaged skills or install them into an agent's skill root.",
     usage:

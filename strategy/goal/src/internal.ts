@@ -8,6 +8,7 @@ const AGENT_FIELDS = [
   "prompt",
   "cwd",
   "profile",
+  "preset",
   "model",
   "settings",
   "strategy",
@@ -157,6 +158,11 @@ export function normalizeAgent(value: unknown, path: string): AgentSpec {
   const profile = expectOptionalString(record.profile, `${path}.profile`);
   if (profile !== undefined) {
     spec.profile = profile;
+  }
+
+  const preset = expectOptionalString(record.preset, `${path}.preset`);
+  if (preset !== undefined) {
+    spec.preset = preset;
   }
 
   const model = expectOptionalString(record.model, `${path}.model`);

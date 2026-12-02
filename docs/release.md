@@ -20,8 +20,13 @@ bun run release:dry-run --package @nones/agentflow-core
 Run the `release.yml` workflow on `main` and choose `package` plus one of:
 
 - `publish: true` — publish the package to npm with the Trusted Publisher, then create or update its GitHub release only if npm publication succeeded.
+- `stage: true` — submit the verified package to npm via the Trusted Publisher. Approve it with npm 2FA after the job prints the staging ID. Use `github_release: true` as well if a GitHub Release should carry the verified artifact while npm approval is pending.
 - `publish: false`, `github_release: true` — create or update only the GitHub release while the npm job is skipped. This is the opt-in bootstrap path for GitHub assets.
-- both `false` — verify, pack and upload an Actions artifact without creating a GitHub Release or publishing to npm.
+- All three `false` — verify, pack and upload an Actions artifact.
+
+Select one of direct publication or staging. For staged versions, approve
+packages in dependency order. A staging receipt confirms upload only.
+Check npm availability again after the maintainer's approval.
 
 A real npm or GitHub release requires the canonical `nones-tools/agentflow` repository and the `main` branch. npm publication additionally requires `NPM_TRUSTED_PUBLISHER_ENABLED=1` in GitHub Actions variables. The `prepare` job packs and smoke-tests the selected workspace, then uploads `package.tgz` and `release.json` with its name, version, commit SHA, tag, asset name and SHA-256. A publishing run also checks that the package's dependency ranges are available on npm. Stable versions get the `latest` npm tag and prereleases get `next`.
 
@@ -45,7 +50,7 @@ The command is idempotent. An existing release gets its assets replaced with `--
 
 Core, OpenCode and Codex can be published independently. Release core before Beads and the three strategies that depend on it. Release the CLI after its dependencies are available.
 
-The npm step uses GitHub OIDC. Configure the selected package's Trusted Publisher on npm for owner `nones-tools`, repository `agentflow`, and workflow `release.yml`. Allow direct npm publishing for that connection and use a GitHub-hosted runner. The OIDC step uses npm CLI for publication and provenance; no npm token or secret fallback is configured. Local development, package preparation, artifact verification and GitHub release automation use Bun. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/)
+The npm step uses GitHub OIDC. Configure the selected package's Trusted Publisher on npm for owner `nones-tools`, repository `agentflow`, and workflow `release.yml`. Enable the chosen npm action for that connection and use a GitHub-hosted runner. The OIDC step uses npm CLI for publication and provenance; no npm token or secret fallback is configured. Local development, package preparation, artifact verification and GitHub release automation use Bun. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/) · [Approval on npm](https://docs.npmjs.com/staged-publishing/#approve-a-staged-package)
 
 If the package is new and npm does not expose its settings yet, an authorized maintainer can stage the verified first tarball and approve it with npm 2FA, then configure the Trusted Publisher for future versions. The `github_release` input can publish the GitHub assets before npm trust is configured. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
 

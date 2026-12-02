@@ -1,3 +1,4 @@
+export { goalAgent } from "./agent";
 export { goalStrategy } from "./strategy";
 export {
   GOAL_PROTOCOL_END,

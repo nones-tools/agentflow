@@ -2,6 +2,10 @@ import { CliError, TimeoutError, UsageError } from "./errors";
 import { emitArtifact, normalizeArtifact } from "./output";
 import type {
   AgentFlowEvent,
+  AgentResultSnapshot,
+  AgentSnapshot,
+  AgentStatus,
+  ArtifactSnapshot,
   ClientLike,
   EventsOptions,
   FlowFacade,
@@ -9,8 +13,11 @@ import type {
   OperatorOptions,
   RunRequest,
   RunSnapshot,
+  RunStatus,
   SendOptions,
+  WaveSnapshot,
   WaveSpec,
+  WaveStatus,
   WaveWaitOptions,
   Writer,
 } from "./types";
@@ -47,6 +54,75 @@ const RUN_TERMINAL = new Set([
   "paused",
   "terminated",
 ]);
+
+const RUN_STATUSES = new Set<RunStatus>([
+  "idle",
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+const WAVE_STATUSES = new Set<WaveStatus>([
+  "pending",
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "blocked",
+  "cancelled",
+]);
+const AGENT_STATUSES = new Set<AgentStatus>([
+  "pending",
+  "running",
+  "paused",
+  "succeeded",
+  "failed",
+  "interrupted",
+  "cancelled",
+]);
+const TURN_STATUSES = new Set([
+  "succeeded",
+  "failed",
+  "interrupted",
+  "rate_limited",
+]);
+
+const LEGACY_RUN_STATUS: Record<string, RunStatus> = {
+  succeeded: "completed",
+  done: "completed",
+  success: "completed",
+  passed: "completed",
+  error: "failed",
+  canceled: "cancelled",
+  interrupted: "failed",
+  blocked: "failed",
+  skipped: "failed",
+  terminated: "cancelled",
+  pending: "idle",
+};
+const LEGACY_WAVE_STATUS: Record<string, WaveStatus> = {
+  succeeded: "completed",
+  done: "completed",
+  success: "completed",
+  passed: "completed",
+  error: "failed",
+  canceled: "cancelled",
+  interrupted: "blocked",
+  skipped: "blocked",
+  terminated: "cancelled",
+};
+const LEGACY_AGENT_STATUS: Record<string, AgentStatus> = {
+  completed: "succeeded",
+  done: "succeeded",
+  success: "succeeded",
+  passed: "succeeded",
+  error: "failed",
+  blocked: "failed",
+  skipped: "failed",
+  canceled: "cancelled",
+  terminated: "cancelled",
+};
 
 export function createFlow(
   client: ClientLike,
@@ -86,7 +162,7 @@ export function createFlow(
       runId: string,
       waveIdOrOptions?: string | WaveWaitOptions,
       maybeOptions?: WaveWaitOptions,
-    ): Promise<RunSnapshot | Record<string, unknown>> {
+    ): Promise<RunSnapshot | WaveSnapshot> {
       const waveId =
         typeof waveIdOrOptions === "string" ? waveIdOrOptions : undefined;
       const waitOptions =
@@ -125,8 +201,10 @@ export function createFlow(
     async append(
       runId: string,
       wavesOrPlan: WaveSpec[] | { waves: WaveSpec[] } | WaveSpec,
-    ): Promise<unknown> {
-      return client.append(runId, { waves: normalizeWaves(wavesOrPlan) });
+    ): Promise<RunSnapshot> {
+      return asSnapshot(
+        await client.append(runId, { waves: normalizeWaves(wavesOrPlan) }),
+      );
     },
 
     async status(runId: string): Promise<RunSnapshot> {
@@ -157,8 +235,8 @@ export function createFlow(
       return client.send(runId, agentId, input);
     },
 
-    async seal(runId: string): Promise<unknown> {
-      return client.seal(runId);
+    async seal(runId: string): Promise<RunSnapshot> {
+      return asSnapshot(await client.seal(runId));
     },
 
     async output(
@@ -185,16 +263,16 @@ export function createFlow(
       return normalized;
     },
 
-    async cancel(runId: string): Promise<unknown> {
-      return client.cancel(runId);
+    async cancel(runId: string): Promise<RunSnapshot> {
+      return asSnapshot(await client.cancel(runId));
     },
 
     async resume(
       runId: string,
       agentId: string,
       resumeOptions: { prompt?: string } = {},
-    ): Promise<unknown> {
-      return client.resume(runId, agentId, resumeOptions);
+    ): Promise<RunSnapshot> {
+      return asSnapshot(await client.resume(runId, agentId, resumeOptions));
     },
 
     async events(
@@ -213,8 +291,8 @@ export function createFlow(
       return normalizeEvents(result);
     },
 
-    async runs(): Promise<unknown> {
-      return client.runs();
+    async runs(): Promise<RunSnapshot[]> {
+      return asRunSnapshots(await client.runs());
     },
 
     async limits(): Promise<unknown> {
@@ -360,11 +438,89 @@ export function normalizeEvents(result: unknown): AgentFlowEvent[] {
   return [];
 }
 
+/**
+ * Validate one run snapshot at the CLI wire boundary.
+ *
+ * Core always returns the native shape, but scripts and older daemons may
+ * return a partial snapshot or the legacy `runId`/`state` aliases. The result
+ * always carries the canonical `id`, `status`, `agents` and `waves` fields;
+ * recognized aliases are preserved for callers that still read them.
+ */
 export function asSnapshot(result: unknown): RunSnapshot {
-  if (result && typeof result === "object" && !Array.isArray(result)) {
-    return result as RunSnapshot;
+  if (!isRecord(result)) {
+    throw invalidSnapshot("core returned a non-object run snapshot");
   }
-  return { value: result };
+
+  const id = nonEmptyString(result, "id") ?? nonEmptyString(result, "runId");
+  if (id === undefined) {
+    throw invalidSnapshot("run snapshot has no id or runId");
+  }
+
+  const planRecord = isRecord(result.plan) ? result.plan : undefined;
+  const waves = normalizeWaveSnapshots(result.waves ?? planRecord?.waves);
+  const agents =
+    normalizeAgentSnapshots(result.agents, "") ??
+    waves.flatMap((wave) => wave.agents);
+
+  const snapshot: RunSnapshot = {
+    id,
+    status: normalizeRunStatus(result.status ?? result.state),
+    strategy: stringValue(result, "strategy") ?? "",
+    adapter: stringValue(result, "adapter") ?? "",
+    sealed: booleanValue(result, "sealed") ?? false,
+    waves,
+    agents,
+    artifacts: normalizeArtifactSnapshots(result.artifacts),
+    createdAt: finiteNumber(result, "createdAt") ?? 0,
+    updatedAt: finiteNumber(result, "updatedAt") ?? 0,
+  };
+
+  copyStrings(snapshot, result, [
+    "name",
+    "predecessorId",
+    "successorId",
+    "profile",
+    "projectId",
+    "projectDir",
+    "scriptDigest",
+    "invocationId",
+    "error",
+  ]);
+  copyNumbers(snapshot, result, [
+    "maxConcurrent",
+    "activeTurns",
+    "revision",
+    "startedAt",
+  ]);
+  copyBooleans(snapshot, result, ["stopped", "terminal", "done"]);
+
+  const runIdAlias = stringValue(result, "runId");
+  if (runIdAlias !== undefined) snapshot.runId = runIdAlias;
+  if (typeof result.state === "string") snapshot.state = snapshot.status;
+
+  if (planRecord !== undefined) {
+    snapshot.plan = {
+      ...planRecord,
+      waves: normalizeWaveSnapshots(planRecord.waves),
+    };
+  }
+
+  copyAdditionalFields(snapshot, result);
+
+  return snapshot;
+}
+
+/** Normalize the several list shapes a core client may answer with. */
+export function asRunSnapshots(result: unknown): RunSnapshot[] {
+  if (Array.isArray(result)) return result.map(asSnapshot);
+  if (isRecord(result)) {
+    if (Array.isArray(result.runs)) return result.runs.map(asSnapshot);
+    if (typeof result.id === "string" || typeof result.runId === "string") {
+      return [asSnapshot(result)];
+    }
+    return Object.values(result).filter(isRecord).map(asSnapshot);
+  }
+  return [];
 }
 
 export function runIdOf(snapshot: unknown): string | undefined {
@@ -377,70 +533,324 @@ export function runIdOf(snapshot: unknown): string | undefined {
 
 export function isRunTerminal(snapshot: RunSnapshot): boolean {
   if (snapshot.terminal === true || snapshot.done === true) return true;
-  const status = statusOf(snapshot);
-  return status !== undefined && RUN_TERMINAL.has(status);
+  return RUN_TERMINAL.has(snapshot.status);
 }
 
-export function isWaveTerminal(wave: Record<string, unknown>): boolean {
-  if (wave.terminal === true || wave.done === true) return true;
-  const status = statusOf(wave);
-  if (status === undefined) return false;
-  if (WAVE_TERMINAL.has(status)) return true;
-  const result = wave.result;
-  if (result && typeof result === "object") {
-    const nested = statusOf(result as Record<string, unknown>);
-    if (nested !== undefined && WAVE_TERMINAL.has(nested)) return true;
-  }
-  return false;
+export function isWaveTerminal(wave: WaveSnapshot): boolean {
+  return WAVE_TERMINAL.has(wave.status);
 }
 
 export function findWave(
   snapshot: RunSnapshot,
   waveId: string,
-): Record<string, unknown> | undefined {
+): WaveSnapshot | undefined {
   const waves = extractWaves(snapshot);
   if (!waves) return undefined;
-  return waves.find((wave) => wave.id === waveId || wave.waveId === waveId);
+  return waves.find((wave) => wave.id === waveId);
 }
 
 export function allWavesTerminal(snapshot: RunSnapshot): boolean {
   const waves = extractWaves(snapshot);
-  if (!waves || waves.length === 0) return false;
+  if (!waves) return false;
   return waves.every((wave) => isWaveTerminal(wave));
 }
 
 export function extractWaves(
   snapshot: RunSnapshot,
-): Record<string, unknown>[] | undefined {
-  let waves: unknown = snapshot.waves;
-  if (waves === undefined) {
-    const plan = snapshot.plan;
-    if (plan && typeof plan === "object") {
-      waves = (plan as { waves?: unknown }).waves;
-    }
+): WaveSnapshot[] | undefined {
+  if (!Array.isArray(snapshot.waves) || snapshot.waves.length === 0) {
+    return undefined;
   }
-  if (Array.isArray(waves)) {
-    return waves.filter(isRecord);
-  }
-  if (waves && typeof waves === "object") {
-    return Object.entries(waves as Record<string, unknown>).map(
-      ([id, value]) => {
-        if (isRecord(value)) return { id, ...value };
-        return { id, status: value };
-      },
-    );
-  }
-  return undefined;
+  return snapshot.waves;
 }
 
-function statusOf(value: Record<string, unknown>): string | undefined {
-  for (const key of ["status", "state", "phase"]) {
-    const candidate = value[key];
-    if (typeof candidate === "string" && candidate.length > 0) {
-      return candidate.toLowerCase();
-    }
+function normalizeWaveSnapshots(value: unknown): WaveSnapshot[] {
+  if (Array.isArray(value)) {
+    return value.map((entry, index) => normalizeWave(entry, index));
   }
-  return undefined;
+  if (isRecord(value)) {
+    return Object.entries(value).map(([id, entry], index) =>
+      normalizeWave(entry, index, id),
+    );
+  }
+  return [];
+}
+
+function normalizeWave(
+  value: unknown,
+  index: number,
+  inheritedId?: string,
+): WaveSnapshot {
+  if (!isRecord(value)) {
+    if (inheritedId !== undefined) {
+      return {
+        id: inheritedId,
+        index,
+        status: normalizeWaveStatus(value),
+        agents: [],
+      };
+    }
+    throw invalidSnapshot(`wave at index ${index} is not an object`);
+  }
+
+  const id =
+    nonEmptyString(value, "id") ??
+    nonEmptyString(value, "waveId") ??
+    inheritedId;
+  if (id === undefined) {
+    throw invalidSnapshot(`wave at index ${index} has no id`);
+  }
+
+  const nestedStatus = isRecord(value.result) ? value.result.status : undefined;
+  let status = normalizeWaveStatus(value.status ?? value.state);
+  if (
+    !WAVE_TERMINAL.has(status) &&
+    typeof nestedStatus === "string" &&
+    WAVE_TERMINAL.has(nestedStatus.toLowerCase())
+  ) {
+    status = normalizeWaveStatus(nestedStatus);
+  }
+
+  return {
+    id,
+    index: finiteNumber(value, "index") ?? index,
+    status,
+    agents: normalizeAgentSnapshots(value.agents, id) ?? [],
+  };
+}
+
+function normalizeAgentSnapshots(
+  value: unknown,
+  waveId: string,
+): AgentSnapshot[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.map((entry, index) => normalizeAgent(entry, waveId, index));
+}
+
+function normalizeAgent(
+  value: unknown,
+  waveId: string,
+  index: number,
+): AgentSnapshot {
+  if (!isRecord(value)) {
+    throw invalidSnapshot(`agent at index ${index} is not an object`);
+  }
+
+  const id = nonEmptyString(value, "id") ?? nonEmptyString(value, "agentId");
+  if (id === undefined) {
+    throw invalidSnapshot(`agent at index ${index} has no id`);
+  }
+
+  const agent: AgentSnapshot = {
+    id,
+    waveId: nonEmptyString(value, "waveId") ?? waveId,
+    status: normalizeAgentStatus(value.status ?? value.state),
+    turns: finiteNumber(value, "turns") ?? 0,
+    strategy: stringValue(value, "strategy") ?? "",
+    adapter: stringValue(value, "adapter") ?? "",
+    prompt: stringValue(value, "prompt") ?? "",
+  };
+
+  copyStrings(agent, value, ["session", "profile"]);
+  const result = normalizeAgentResult(value.result);
+  if (result !== undefined) agent.result = result;
+  return agent;
+}
+
+function normalizeAgentResult(value: unknown): AgentResultSnapshot | undefined {
+  if (!isRecord(value)) return undefined;
+
+  const result: AgentResultSnapshot = {};
+  const status = nonEmptyString(value, "status");
+  if (status !== undefined && TURN_STATUSES.has(status)) {
+    result.status = status as AgentResultSnapshot["status"];
+  }
+  copyStrings(result, value, ["text", "error", "reason"]);
+  if (isRecord(value.artifacts)) result.artifacts = { ...value.artifacts };
+  return result;
+}
+
+function normalizeArtifactSnapshots(value: unknown): ArtifactSnapshot[] {
+  if (!Array.isArray(value)) return [];
+
+  const artifacts: ArtifactSnapshot[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (!isRecord(entry)) {
+      throw invalidSnapshot(`artifact at index ${index} is not an object`);
+    }
+    const id = nonEmptyString(entry, "id");
+    if (id === undefined) {
+      throw invalidSnapshot(`artifact at index ${index} has no id`);
+    }
+    const type =
+      entry.type === "json" || entry.type === "text" || entry.type === "file"
+        ? entry.type
+        : "json";
+    const state =
+      entry.state === "declared" ||
+      entry.state === "staged" ||
+      entry.state === "missing" ||
+      entry.state === "invalid"
+        ? entry.state
+        : "declared";
+    const artifact: ArtifactSnapshot = {
+      id,
+      type,
+      required: booleanValue(entry, "required") ?? false,
+      state,
+    };
+    const error = stringValue(entry, "error");
+    if (error !== undefined) artifact.error = error;
+    artifacts.push(artifact);
+  }
+  return artifacts;
+}
+
+function normalizeRunStatus(value: unknown): RunStatus {
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (RUN_STATUSES.has(status as RunStatus)) return status as RunStatus;
+  const legacy = LEGACY_RUN_STATUS[status];
+  if (legacy !== undefined) return legacy;
+  if (status === "") return "running";
+  throw invalidSnapshot(`run snapshot has an unknown status "${value}"`);
+}
+
+function normalizeWaveStatus(value: unknown): WaveStatus {
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (WAVE_STATUSES.has(status as WaveStatus)) return status as WaveStatus;
+  const legacy = LEGACY_WAVE_STATUS[status];
+  if (legacy !== undefined) return legacy;
+  if (status === "") return "pending";
+  throw invalidSnapshot(`wave has an unknown status "${value}"`);
+}
+
+function normalizeAgentStatus(value: unknown): AgentStatus {
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (AGENT_STATUSES.has(status as AgentStatus)) return status as AgentStatus;
+  const legacy = LEGACY_AGENT_STATUS[status];
+  if (legacy !== undefined) return legacy;
+  if (status === "") return "pending";
+  throw invalidSnapshot(`agent has an unknown status "${value}"`);
+}
+
+function copyStrings(
+  target: object,
+  source: Record<string, unknown>,
+  keys: readonly string[],
+): void {
+  const record = target as Record<string, unknown>;
+  for (const key of keys) {
+    const value = stringValue(source, key);
+    if (value !== undefined) record[key] = value;
+  }
+}
+
+function copyNumbers(
+  target: object,
+  source: Record<string, unknown>,
+  keys: readonly string[],
+): void {
+  const record = target as Record<string, unknown>;
+  for (const key of keys) {
+    const value = finiteNumber(source, key);
+    if (value !== undefined) record[key] = value;
+  }
+}
+
+function copyBooleans(
+  target: object,
+  source: Record<string, unknown>,
+  keys: readonly string[],
+): void {
+  const record = target as Record<string, unknown>;
+  for (const key of keys) {
+    const value = booleanValue(source, key);
+    if (value !== undefined) record[key] = value;
+  }
+}
+
+const SNAPSHOT_FIELDS = new Set([
+  "id",
+  "runId",
+  "status",
+  "state",
+  "strategy",
+  "adapter",
+  "sealed",
+  "waves",
+  "agents",
+  "artifacts",
+  "createdAt",
+  "updatedAt",
+  "name",
+  "predecessorId",
+  "successorId",
+  "profile",
+  "projectId",
+  "projectDir",
+  "scriptDigest",
+  "invocationId",
+  "error",
+  "maxConcurrent",
+  "activeTurns",
+  "revision",
+  "startedAt",
+  "stopped",
+  "terminal",
+  "done",
+  "plan",
+]);
+
+/** Preserve additive daemon fields without letting them replace native ones. */
+function copyAdditionalFields(
+  snapshot: RunSnapshot,
+  source: Record<string, unknown>,
+): void {
+  const record = snapshot as Record<string, unknown>;
+  for (const [key, value] of Object.entries(source)) {
+    if (!SNAPSHOT_FIELDS.has(key)) record[key] = value;
+  }
+}
+
+function stringValue(
+  record: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function nonEmptyString(
+  record: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = stringValue(record, key);
+  return value !== undefined && value.length > 0 ? value : undefined;
+}
+
+function finiteNumber(
+  record: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const value = record[key];
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function booleanValue(
+  record: Record<string, unknown>,
+  key: string,
+): boolean | undefined {
+  const value = record[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function invalidSnapshot(message: string): CliError {
+  return new CliError(message, {
+    code: "RUNTIME",
+    hint: "make sure the daemon and the CLI use compatible AgentFlow versions",
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

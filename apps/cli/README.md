@@ -1,5 +1,7 @@
 # `@nones/agentflow`
 
+![AgentFlow CLI by Nones Tools](https://raw.githubusercontent.com/nones-tools/agentflow/main/assets/brand/banner-agentflow-cli.png)
+
 AgentFlow's local control plane CLI. Run a trusted Bun TypeScript or JavaScript
 file against a local daemon, inspect runs, stream events, work with declared
 artifacts, and operate a local Beads board.
@@ -26,7 +28,11 @@ point directly; no separate build step is needed.
 
 ## Quick start
 
-Create `agentflow.config.json` next to your project:
+Initialize the project and its agent instructions with `agentflow init`.
+Run `agentflow init --help` to choose a configuration format or preview files.
+See the [agent guide](https://github.com/nones-tools/agentflow/blob/main/docs/agents.md) for the next steps.
+
+You can also write `agentflow.json` in your project manually:
 
 ```json
 {

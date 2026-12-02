@@ -48,6 +48,7 @@ import {
 } from "./errors";
 import { createFlow, normalizeWaves } from "./flow";
 import { CLI_VERSION, renderCommandHelp, renderMainHelp } from "./help";
+import { runInitCommand } from "./init";
 import { inspectRuns, readRunLogs } from "./inspection";
 import { stableStringify, writeJson } from "./json";
 import {
@@ -90,13 +91,7 @@ import {
 import { loadScript } from "./script";
 import { runSkillCommand } from "./skills/command";
 import { readUtf8 } from "./text";
-import type {
-  ClientLike,
-  FlowFacade,
-  RunSnapshot,
-  WaveSpec,
-  Writer,
-} from "./types";
+import type { ClientLike, FlowFacade, WaveSpec, Writer } from "./types";
 import {
   defaultGlobalRoot,
   runUpdate,
@@ -915,6 +910,12 @@ async function executeCommand(
       });
     }
 
+    case "init": {
+      const result = await runInitCommand({ args: parsed, cwd });
+      writeJson(context.stdout, result, context.compact);
+      return result.ok ? 0 : 1;
+    }
+
     case "workflow": {
       return await runWorkflowCommand(parsed, {
         cwd,
@@ -1086,20 +1087,33 @@ function parseDelivery(
   return value;
 }
 
-function normalizeRuns(value: unknown): RunSnapshot[] {
-  if (Array.isArray(value)) return value.filter(isRecord) as RunSnapshot[];
+/**
+ * A run record from the `runs` listing. Kept structural and loose on purpose:
+ * the command preserves legacy wire shapes and only sorts by known timestamps,
+ * so it must not pretend every listing entry is a typed `RunSnapshot`.
+ */
+type RunListingRecord = {
+  id?: unknown;
+  runId?: unknown;
+  startedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  [key: string]: unknown;
+};
+
+function normalizeRuns(value: unknown): RunListingRecord[] {
+  if (Array.isArray(value)) return value.filter(isRecord);
   if (isRecord(value)) {
-    if (Array.isArray(value.runs))
-      return value.runs.filter(isRecord) as RunSnapshot[];
+    if (Array.isArray(value.runs)) return value.runs.filter(isRecord);
     if (typeof value.id === "string" || typeof value.runId === "string") {
-      return [value as RunSnapshot];
+      return [value];
     }
-    return Object.values(value).filter(isRecord) as RunSnapshot[];
+    return Object.values(value).filter(isRecord);
   }
   return [];
 }
 
-function compareRuns(left: RunSnapshot, right: RunSnapshot): number {
+function compareRuns(left: RunListingRecord, right: RunListingRecord): number {
   const timeComparison = compareTime(timeOf(left), timeOf(right));
   if (timeComparison !== 0) return timeComparison;
   return String(runIdOf(left) ?? "").localeCompare(
@@ -1107,7 +1121,7 @@ function compareRuns(left: RunSnapshot, right: RunSnapshot): number {
   );
 }
 
-function timeOf(run: RunSnapshot): unknown {
+function timeOf(run: RunListingRecord): unknown {
   return run.startedAt ?? run.createdAt ?? run.updatedAt;
 }
 
@@ -1122,7 +1136,7 @@ function compareTime(left: unknown, right: unknown): number {
   return String(left).localeCompare(String(right));
 }
 
-function runIdOf(run: RunSnapshot): string | undefined {
+function runIdOf(run: RunListingRecord): string | undefined {
   if (typeof run.id === "string") return run.id;
   if (typeof run.runId === "string") return run.runId;
   return undefined;

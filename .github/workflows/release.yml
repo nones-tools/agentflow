@@ -22,6 +22,11 @@ on:
         required: true
         default: false
         type: boolean
+      stage:
+        description: Stage the package on npm using the Trusted Publisher for maintainer approval
+        required: true
+        default: false
+        type: boolean
       github_release:
         description: Create or update only the GitHub release (no npm publication)
         required: true
@@ -46,17 +51,22 @@ jobs:
       sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - name: Validate requested release
-        if: inputs.publish || inputs.github_release
+        if: inputs.publish || inputs.stage || inputs.github_release
         env:
           PUBLISH: ${{ inputs.publish }}
+          STAGE: ${{ inputs.stage }}
           TRUSTED_PUBLISHER_ENABLED: ${{ vars.NPM_TRUSTED_PUBLISHER_ENABLED }}
         run: |
           if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main ]]; then
             echo 'Release requires nones-tools/agentflow main.' >&2
             exit 1
           fi
-          if [[ "$PUBLISH" == "true" && "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
-            echo 'npm publication requires NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
+          if [[ "$PUBLISH" == "true" && "$STAGE" == "true" ]]; then
+            echo 'Choose either direct npm publication or staging.' >&2
+            exit 1
+          fi
+          if [[ ( "$PUBLISH" == "true" || "$STAGE" == "true" ) && "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
+            echo 'npm publication or staging requires NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -84,9 +94,9 @@ jobs:
           overwrite: true
 
   npm:
-    name: publish one package to npm (OIDC)
+    name: publish or stage one package on npm (OIDC)
     needs: prepare
-    if: inputs.publish && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
+    if: (inputs.publish || inputs.stage) && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -108,16 +118,30 @@ jobs:
         with:
           name: agentflow-release-${{ github.run_id }}
           path: ${{ runner.temp }}/agentflow-release
-      - name: Validate the artifact and publish it
+      - name: Validate the artifact and submit it to npm
         shell: bash
         env:
+          STAGE: ${{ inputs.stage }}
           RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$RELEASE_SHA256"
           out="$RUNNER_TEMP/agentflow-release"
-          tag="$(bun scripts/release.ts verify-artifact --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256" --check-registry true)"
-          npm publish "$out/package.tgz" --registry=https://registry.npmjs.org/ --access public --tag "$tag" --provenance --ignore-scripts
+          verify_args=(--package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256")
+          npm_args=("$out/package.tgz" --registry=https://registry.npmjs.org/ --access public --provenance --ignore-scripts)
+          if [[ "$STAGE" == "true" ]]; then
+            tag="$(bun scripts/release.ts verify-artifact "${verify_args[@]}")"
+            npm stage publish "${npm_args[@]}" --tag "$tag" --json > "$RUNNER_TEMP/agentflow-npm-stage.json"
+            bun -e '
+              const results = await Bun.file(process.argv[1]).json();
+              const id = results[process.env.RELEASE_PACKAGE]?.stageId;
+              if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id ?? "")) throw new Error("npm did not return a staging ID");
+              console.log(`Maintainer approval: \`npm stage approve ${id}\``);
+            ' "$RUNNER_TEMP/agentflow-npm-stage.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            tag="$(bun scripts/release.ts verify-artifact "${verify_args[@]}" --check-registry true)"
+            npm publish "${npm_args[@]}" --tag "$tag"
+          fi
 
   github-release:
     name: attach the verified package to a GitHub release
@@ -127,7 +151,7 @@ jobs:
       needs.prepare.result == 'success' &&
       (
         (inputs.publish && needs.npm.result == 'success') ||
-        (inputs.github_release && !inputs.publish)
+        (inputs.github_release && !inputs.publish && (!inputs.stage || needs.npm.result == 'success'))
       ) &&
       github.repository == 'nones-tools/agentflow' &&
       github.ref == 'refs/heads/main'
