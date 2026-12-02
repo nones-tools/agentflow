@@ -389,10 +389,10 @@ export interface ResolveAgentDefaultsOptions {
  * Resolve the effective spec for one agent without persisting anything.
  *
  * Precedence is explicit agent script fields, then the explicitly selected
- * named preset, then `agentDefaults`. The model keeps that order and finally
- * falls back to the configured profile model, so a profile's configured model
- * always wins over a provider's generic default. An unknown preset or profile
- * fails here, before admission.
+ * named preset, then `agentDefaults`. The model keeps that order, then prefers
+ * the configured profile model over a generic `agentDefaults` fallback. A
+ * profile model is left for the provider to resolve instead of being copied
+ * into the spec. An unknown preset or profile fails here, before admission.
  */
 export function applyAgentDefaults(
   spec: AgentSpec,
