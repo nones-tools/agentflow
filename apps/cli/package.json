@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local multi-agent control plane CLI",
   "type": "module",
   "bin": {
@@ -52,6 +52,11 @@
     "@nones/agentflow-opencode": "workspace:^",
     "@nones/agentflow-strategy-agent": "workspace:^",
     "@nones/agentflow-strategy-goal": "workspace:^",
-    "@nones/agentflow-strategy-workflow": "workspace:^"
-  }
+    "@nones/agentflow-strategy-workflow": "workspace:^",
+    "commander": "15.1.0"
+  },
+  "bugs": {
+    "url": "https://github.com/nones-tools/agentflow/issues"
+  },
+  "license": "MIT"
 }

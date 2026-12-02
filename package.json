@@ -16,8 +16,8 @@
   "scripts": {
     "build": "bun run --workspaces --if-present build",
     "cli": "bun apps/cli/src/main.ts",
-    "fmt": "bun fmt --no-script apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md SPEC.md docs skills",
-    "fmt:check": "bun fmt --no-script --check apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md SPEC.md docs skills",
+    "fmt": "bun fmt --no-script apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md CONTRIBUTING.md SPEC.md docs skills",
+    "fmt:check": "bun fmt --no-script --check apps providers modules strategy test examples scripts .github package.json bunfig.toml tsconfig.json AGENTS.md README.md CONTRIBUTING.md SPEC.md docs skills",
     "imports:check": "bun scripts/check-imports.ts",
     "pack:check": "bun scripts/pack-check.ts",
     "release:dry-run": "bun scripts/release.ts dry-run",
@@ -28,5 +28,6 @@
   },
   "devDependencies": {
     "@types/bun": "1.4.5"
-  }
+  },
+  "license": "MIT"
 }

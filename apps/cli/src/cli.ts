@@ -1,13 +1,11 @@
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import type { Command } from "commander";
 import {
   allOptions,
-  assertKnownOptions,
   option,
-  parseArgv,
   parseIntegerOption,
   requirePositional,
-  type CommandOptionSpec,
   type ParsedArgs,
 } from "./args";
 import { runBoardCommand, type BoardCommandOptions } from "./board-command";
@@ -35,6 +33,13 @@ import { createFlow, normalizeWaves } from "./flow";
 import { CLI_VERSION, renderCommandHelp, renderMainHelp } from "./help";
 import { stableStringify, writeJson } from "./json";
 import { emitArtifact } from "./output";
+import {
+  COMMAND_OPTION_DEFINITIONS,
+  asUsageError,
+  buildProgram,
+  normalizeArgv,
+  parsedArgsFromCommand,
+} from "./program";
 import { loadScript } from "./script";
 import { readUtf8 } from "./text";
 import type {
@@ -65,48 +70,6 @@ export interface CliDeps {
   isTTY?: boolean;
 }
 
-const COMMAND_SPECS: Record<string, CommandOptionSpec> = {
-  serve: {},
-  run: {},
-  runs: { values: ["limit"] },
-  status: {},
-  watch: {
-    values: ["after", "agent", "timeout", "interval"],
-    flags: ["once", "follow"],
-  },
-  attach: {
-    values: ["after", "agent", "timeout", "interval", "delivery"],
-    flags: ["once", "follow", "interactive"],
-  },
-  append: {
-    values: ["json", "file", "plan"],
-    flags: ["wait"],
-  },
-  send: {
-    values: ["message", "prompt", "from-run", "delivery", "message-id"],
-    flags: ["stdin"],
-  },
-  seal: {},
-  cancel: {},
-  resume: { values: ["message"] },
-  providers: {},
-  doctor: { flags: ["no-provider", "require-server"] },
-  limits: { values: ["group"] },
-  board: {
-    values: [
-      "cwd",
-      "limit",
-      "run",
-      "agent",
-      "state",
-      "dependency",
-      "reason",
-      "evidence",
-    ],
-  },
-  output: { values: ["to", "out"] },
-};
-
 interface CommandContext {
   parsed: ParsedArgs;
   cwd: string;
@@ -125,494 +88,524 @@ interface ConnectedContext {
 }
 
 export async function runCli(deps: CliDeps = {}): Promise<number> {
-  const argv = deps.argv ?? [];
+  const argv = normalizeArgv(deps.argv ?? []);
   const cwd = deps.cwd ?? process.cwd();
   const env = deps.env ?? Bun.env;
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
   const debug = env.AGENTFLOW_DEBUG === "1";
   const isTTY = deps.isTTY ?? process.stdin.isTTY === true;
-  const debugWriter = stderr;
+  const io = { cwd, env, stdout, stderr, isTTY, deps };
+  let exitCode = 0;
 
-  let parsed: ParsedArgs;
-  try {
-    parsed = parseArgv(argv);
-  } catch (error) {
-    debugWriter.write(formatError(error, debug));
-    return exitCodeFor(error);
-  }
-
-  try {
+  const program = buildProgram();
+  program.action(function (this: Command) {
+    const parsed = parsedArgsFromCommand(this, argv);
     if (parsed.flags.has("version")) {
       stdout.write(`agentflow ${CLI_VERSION}\n`);
-      return 0;
+      return;
     }
-
-    if (parsed.flags.has("help") || parsed.command === "help") {
-      const topic =
-        parsed.command === "help" ? parsed.positionals[0] : parsed.command;
-      if (parsed.command === "help" && parsed.positionals.length > 1) {
-        throw new UsageError("help accepts at most one command name");
-      }
+    if (parsed.flags.has("help")) {
+      const topic = parsed.positionals[0];
       stdout.write(
-        topic === undefined || topic === "help"
-          ? renderMainHelp()
-          : renderCommandHelp(topic),
+        topic === undefined ? renderMainHelp() : renderCommandHelp(topic),
       );
-      return 0;
+      return;
     }
-
-    if (parsed.command === undefined) {
+    if (parsed.positionals.length === 0) {
       stderr.write(renderMainHelp());
-      return 2;
+      exitCode = 2;
+      return;
     }
+    throw new UsageError(
+      `unknown command "${parsed.positionals[0]}"`,
+      "run agentflow --help",
+    );
+  });
 
-    const command = parsed.command;
-    const spec = COMMAND_SPECS[command];
-    if (!spec) {
-      throw new UsageError(
-        `unknown command "${command}"`,
-        "run agentflow --help",
-      );
+  for (const name of Object.keys(COMMAND_OPTION_DEFINITIONS)) {
+    const command = program.commands.find(
+      (candidate) => candidate.name() === name,
+    );
+    if (!command) throw new Error(`missing command definition: ${name}`);
+    command.action(async function (this: Command) {
+      const parsed = parsedArgsFromCommand(this, argv);
+      if (parsed.flags.has("version")) {
+        stdout.write(`agentflow ${CLI_VERSION}\n`);
+        return;
+      }
+      if (parsed.flags.has("help")) {
+        stdout.write(renderCommandHelp(name));
+        return;
+      }
+      exitCode = await executeCommand(parsed, io);
+    });
+  }
+
+  const helpCommand = program.commands.find(
+    (candidate) => candidate.name() === "help",
+  );
+  if (!helpCommand) throw new Error("missing help command definition");
+  helpCommand.action(function (this: Command) {
+    const parsed = parsedArgsFromCommand(this, argv);
+    if (parsed.flags.has("version")) {
+      stdout.write(`agentflow ${CLI_VERSION}\n`);
+      return;
     }
-    assertKnownOptions(parsed, spec);
+    if (parsed.positionals.length > 1) {
+      throw new UsageError("help accepts at most one command name");
+    }
+    const topic = parsed.positionals[0];
+    stdout.write(
+      topic === undefined || topic === "help"
+        ? renderMainHelp()
+        : renderCommandHelp(topic),
+    );
+  });
 
-    const context: CommandContext = {
-      parsed,
+  try {
+    await program.parseAsync(argv, { from: "user" });
+    return exitCode;
+  } catch (error) {
+    const normalized = asUsageError(error);
+    stderr.write(formatError(normalized, debug));
+    return exitCodeFor(normalized);
+  }
+}
+
+interface CommandIo {
+  cwd: string;
+  env: Env;
+  stdout: Writer;
+  stderr: Writer;
+  isTTY: boolean;
+  deps: CliDeps;
+}
+
+async function executeCommand(
+  parsed: ParsedArgs,
+  io: CommandIo,
+): Promise<number> {
+  const { cwd, env, stdout, stderr, isTTY, deps } = io;
+  const command = parsed.command;
+  const context: CommandContext = {
+    parsed,
+    cwd,
+    env,
+    stdout,
+    stderr,
+    compact: parsed.flags.has("compact"),
+    quiet: parsed.flags.has("quiet"),
+  };
+
+  let configPromise: Promise<LoadedConfig> | undefined;
+  const getConfig = (): Promise<LoadedConfig> => {
+    if (!configPromise) {
+      const loader = deps.loadConfig ?? loadConfig;
+      configPromise = loader({
+        cwd,
+        env,
+        explicitPath: option(parsed, "config"),
+      });
+    }
+    return configPromise;
+  };
+
+  const selectedProfile = (loaded: LoadedConfig): string | undefined =>
+    resolveDefaultProfile(loaded.config, {
+      flag: option(parsed, "profile"),
+      env,
+    });
+
+  const socketFor = (loaded: LoadedConfig): string => {
+    const socketPath = resolveSocketPath(loaded.config, {
       cwd,
       env,
-      stdout,
-      stderr,
-      compact: parsed.flags.has("compact"),
-      quiet: parsed.flags.has("quiet"),
-    };
+      flag: option(parsed, "socket"),
+    });
+    assertShortSocketPath(socketPath);
+    return socketPath;
+  };
 
-    let configPromise: Promise<LoadedConfig> | undefined;
-    const getConfig = (): Promise<LoadedConfig> => {
-      if (!configPromise) {
-        const loader = deps.loadConfig ?? loadConfig;
-        configPromise = loader({
-          cwd,
-          env,
-          explicitPath: option(parsed, "config"),
-        });
-      }
-      return configPromise;
-    };
+  const connect = deps.connect ?? connectClient;
+  const withClient = async <T>(
+    fn: (connected: ConnectedContext) => Promise<T>,
+  ): Promise<T> => {
+    const loaded = await getConfig();
+    const defaultProfile = selectedProfile(loaded);
+    const socketPath = socketFor(loaded);
+    const client = await connect({ socketPath });
+    try {
+      return await fn({ client, loaded, socketPath, defaultProfile });
+    } finally {
+      await closeClient(client);
+    }
+  };
 
-    const selectedProfile = (loaded: LoadedConfig): string | undefined =>
-      resolveDefaultProfile(loaded.config, {
-        flag: option(parsed, "profile"),
-        env,
-      });
+  const flowFor = (client: ClientLike, defaultProfile?: string): FlowFacade =>
+    createFlow(client, {
+      cwd,
+      ...(defaultProfile !== undefined ? { defaultProfile } : {}),
+      ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(deps.randomUUID !== undefined ? { randomUUID: deps.randomUUID } : {}),
+    });
 
-    const socketFor = (loaded: LoadedConfig): string => {
-      const socketPath = resolveSocketPath(loaded.config, {
-        cwd,
-        env,
-        flag: option(parsed, "socket"),
-      });
-      assertShortSocketPath(socketPath);
-      return socketPath;
-    };
-
-    const connect = deps.connect ?? connectClient;
-    const withClient = async <T>(
-      fn: (connected: ConnectedContext) => Promise<T>,
-    ): Promise<T> => {
+  switch (command) {
+    case "serve": {
       const loaded = await getConfig();
-      const defaultProfile = selectedProfile(loaded);
-      const socketPath = socketFor(loaded);
-      const client = await connect({ socketPath });
-      try {
-        return await fn({ client, loaded, socketPath, defaultProfile });
-      } finally {
-        await closeClient(client);
-      }
-    };
-
-    const flowFor = (client: ClientLike, defaultProfile?: string): FlowFacade =>
-      createFlow(client, {
+      selectedProfile(loaded);
+      const stateDir = resolveStateDir(loaded.config, {
         cwd,
-        ...(defaultProfile !== undefined ? { defaultProfile } : {}),
-        ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
-        ...(deps.now !== undefined ? { now: deps.now } : {}),
-        ...(deps.randomUUID !== undefined
-          ? { randomUUID: deps.randomUUID }
-          : {}),
+        env,
+        flag: option(parsed, "state-dir"),
       });
+      const socketPath = socketFor(loaded);
+      const start = deps.startServer ?? startServer;
+      const handle = await start({
+        config: loaded.config,
+        ...(loaded.path !== undefined ? { configPath: loaded.path } : {}),
+        cwd,
+        env,
+        ...(option(parsed, "profile") !== undefined
+          ? { profile: option(parsed, "profile") }
+          : {}),
+        socketPath,
+        stateDir,
+      });
+      if (!context.quiet) {
+        context.stderr.write(`agentflow: serving on ${handle.socketPath}\n`);
+      }
+      if (deps.startServer === undefined) {
+        installServerSignals(handle);
+      }
+      return 0;
+    }
 
-    switch (command) {
-      case "serve": {
-        const loaded = await getConfig();
-        selectedProfile(loaded);
-        const stateDir = resolveStateDir(loaded.config, {
-          cwd,
-          env,
-          flag: option(parsed, "state-dir"),
-        });
-        const socketPath = socketFor(loaded);
-        const start = deps.startServer ?? startServer;
-        const handle = await start({
-          config: loaded.config,
-          ...(loaded.path !== undefined ? { configPath: loaded.path } : {}),
-          cwd,
-          env,
-          ...(option(parsed, "profile") !== undefined
-            ? { profile: option(parsed, "profile") }
+    case "run": {
+      const scriptPath = requirePositional(parsed, 0, "script path");
+      if (parsed.positionals.length > 1) {
+        throw new UsageError(`unexpected argument "${parsed.positionals[1]}"`);
+      }
+      const loader = deps.loadScript ?? loadScript;
+      const script = await loader(scriptPath, cwd);
+      await withClient(async ({ client, defaultProfile }) => {
+        const flow = flowFor(client, defaultProfile);
+        const result = await script.fn(flow);
+        if (result !== undefined) {
+          writeJson(context.stdout, result, context.compact);
+        }
+      });
+      return 0;
+    }
+
+    case "runs": {
+      const limit = parseIntegerOption(option(parsed, "limit"), "--limit", {
+        min: 1,
+        max: 100_000,
+      });
+      await withClient(async ({ client }) => {
+        const runs = normalizeRuns(await client.runs());
+        runs.sort(compareRuns);
+        const selected = limit === undefined ? runs : runs.slice(0, limit);
+        writeJson(context.stdout, selected, context.compact);
+      });
+      return 0;
+    }
+
+    case "status": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      await withClient(async ({ client }) => {
+        writeJson(context.stdout, await client.status(runId), context.compact);
+      });
+      return 0;
+    }
+
+    case "watch": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const after = parseIntegerOption(option(parsed, "after"), "--after", {
+        min: 0,
+      });
+      const timeoutMs = parseIntegerOption(
+        option(parsed, "timeout"),
+        "--timeout",
+        { min: 0 },
+      );
+      const pollMs = parseIntegerOption(
+        option(parsed, "interval"),
+        "--interval",
+        { min: 1 },
+      );
+      await withClient(async ({ client }) => {
+        await watchRun({
+          client,
+          runId,
+          ...(after !== undefined ? { after } : {}),
+          ...(option(parsed, "agent") !== undefined
+            ? { agentId: option(parsed, "agent") }
             : {}),
-          socketPath,
-          stateDir,
+          once: parsed.flags.has("once"),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(pollMs !== undefined ? { pollMs } : {}),
+          ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+          ...(deps.now !== undefined ? { now: deps.now } : {}),
+          write: context.stdout,
         });
-        if (!context.quiet) {
-          context.stderr.write(`agentflow: serving on ${handle.socketPath}\n`);
+      });
+      return 0;
+    }
+
+    case "attach": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const agentId = option(parsed, "agent") ?? parsed.positionals[1];
+      const after = parseIntegerOption(option(parsed, "after"), "--after", {
+        min: 0,
+      });
+      const timeoutMs = parseIntegerOption(
+        option(parsed, "timeout"),
+        "--timeout",
+        { min: 0 },
+      );
+      const pollMs = parseIntegerOption(
+        option(parsed, "interval"),
+        "--interval",
+        { min: 1 },
+      );
+      const delivery = parseDelivery(option(parsed, "delivery"));
+
+      if (parsed.flags.has("interactive")) {
+        if (!isTTY) {
+          throw new UsageError("--interactive requires a TTY");
         }
-        if (deps.startServer === undefined) {
-          installServerSignals(handle);
+        if (!agentId) {
+          throw new UsageError("interactive attach requires an agent ID");
         }
+        await withClient(async ({ client }) => {
+          await interactiveAttach({
+            client,
+            runId,
+            agentId,
+            delivery,
+            after,
+            timeoutMs,
+            pollMs,
+            stdout: context.stdout,
+            stderr: context.stderr,
+            deps,
+          });
+        });
         return 0;
       }
 
-      case "run": {
-        const scriptPath = requirePositional(parsed, 0, "script path");
-        if (parsed.positionals.length > 1) {
-          throw new UsageError(
-            `unexpected argument "${parsed.positionals[1]}"`,
-          );
-        }
-        const loader = deps.loadScript ?? loadScript;
-        const script = await loader(scriptPath, cwd);
-        await withClient(async ({ client, defaultProfile }) => {
+      await withClient(async ({ client }) => {
+        await watchRun({
+          client,
+          runId,
+          ...(after !== undefined ? { after } : {}),
+          ...(agentId !== undefined ? { agentId } : {}),
+          once: parsed.flags.has("once"),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(pollMs !== undefined ? { pollMs } : {}),
+          ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+          ...(deps.now !== undefined ? { now: deps.now } : {}),
+          write: context.stdout,
+        });
+      });
+      return 0;
+    }
+
+    case "append": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const waves = normalizeWaves(await readAppendPayload(parsed, cwd, deps));
+      await withClient(async ({ client, defaultProfile }) => {
+        const result = await client.append(runId, { waves });
+        if (parsed.flags.has("wait")) {
           const flow = flowFor(client, defaultProfile);
-          const result = await script.fn(flow);
-          if (result !== undefined) {
-            writeJson(context.stdout, result, context.compact);
+          for (const wave of waves) {
+            if (typeof wave.id === "string" && wave.id.length > 0) {
+              await flow.waitWave(runId, wave.id);
+            }
           }
-        });
-        return 0;
-      }
-
-      case "runs": {
-        const limit = parseIntegerOption(option(parsed, "limit"), "--limit", {
-          min: 1,
-          max: 100_000,
-        });
-        await withClient(async ({ client }) => {
-          const runs = normalizeRuns(await client.runs());
-          runs.sort(compareRuns);
-          const selected = limit === undefined ? runs : runs.slice(0, limit);
-          writeJson(context.stdout, selected, context.compact);
-        });
-        return 0;
-      }
-
-      case "status": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        await withClient(async ({ client }) => {
           writeJson(
             context.stdout,
             await client.status(runId),
             context.compact,
           );
-        });
-        return 0;
-      }
-
-      case "watch": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const after = parseIntegerOption(option(parsed, "after"), "--after", {
-          min: 0,
-        });
-        const timeoutMs = parseIntegerOption(
-          option(parsed, "timeout"),
-          "--timeout",
-          { min: 0 },
-        );
-        const pollMs = parseIntegerOption(
-          option(parsed, "interval"),
-          "--interval",
-          { min: 1 },
-        );
-        await withClient(async ({ client }) => {
-          await watchRun({
-            client,
-            runId,
-            ...(after !== undefined ? { after } : {}),
-            ...(option(parsed, "agent") !== undefined
-              ? { agentId: option(parsed, "agent") }
-              : {}),
-            once: parsed.flags.has("once"),
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-            ...(pollMs !== undefined ? { pollMs } : {}),
-            ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
-            ...(deps.now !== undefined ? { now: deps.now } : {}),
-            write: context.stdout,
-          });
-        });
-        return 0;
-      }
-
-      case "attach": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const agentId = option(parsed, "agent") ?? parsed.positionals[1];
-        const after = parseIntegerOption(option(parsed, "after"), "--after", {
-          min: 0,
-        });
-        const timeoutMs = parseIntegerOption(
-          option(parsed, "timeout"),
-          "--timeout",
-          { min: 0 },
-        );
-        const pollMs = parseIntegerOption(
-          option(parsed, "interval"),
-          "--interval",
-          { min: 1 },
-        );
-        const delivery = parseDelivery(option(parsed, "delivery"));
-
-        if (parsed.flags.has("interactive")) {
-          if (!isTTY) {
-            throw new UsageError("--interactive requires a TTY");
-          }
-          if (!agentId) {
-            throw new UsageError("interactive attach requires an agent ID");
-          }
-          await withClient(async ({ client }) => {
-            await interactiveAttach({
-              client,
-              runId,
-              agentId,
-              delivery,
-              after,
-              timeoutMs,
-              pollMs,
-              stdout: context.stdout,
-              stderr: context.stderr,
-              deps,
-            });
-          });
-          return 0;
+          return;
         }
-
-        await withClient(async ({ client }) => {
-          await watchRun({
-            client,
-            runId,
-            ...(after !== undefined ? { after } : {}),
-            ...(agentId !== undefined ? { agentId } : {}),
-            once: parsed.flags.has("once"),
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-            ...(pollMs !== undefined ? { pollMs } : {}),
-            ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
-            ...(deps.now !== undefined ? { now: deps.now } : {}),
-            write: context.stdout,
-          });
-        });
-        return 0;
-      }
-
-      case "append": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const waves = normalizeWaves(
-          await readAppendPayload(parsed, cwd, deps),
+        writeJson(
+          context.stdout,
+          result ?? { runId, waves: waves.map((wave) => wave.id) },
+          context.compact,
         );
-        await withClient(async ({ client, defaultProfile }) => {
-          const result = await client.append(runId, { waves });
-          if (parsed.flags.has("wait")) {
-            const flow = flowFor(client, defaultProfile);
-            for (const wave of waves) {
-              if (typeof wave.id === "string" && wave.id.length > 0) {
-                await flow.waitWave(runId, wave.id);
-              }
-            }
-            writeJson(
-              context.stdout,
-              await client.status(runId),
-              context.compact,
-            );
-            return;
-          }
-          writeJson(
-            context.stdout,
-            result ?? { runId, waves: waves.map((wave) => wave.id) },
-            context.compact,
-          );
-        });
-        return 0;
-      }
+      });
+      return 0;
+    }
 
-      case "send": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const agentId = requirePositional(parsed, 1, "agent ID");
-        const prompt = await resolveMessage(parsed, deps);
-        const delivery = parseDelivery(option(parsed, "delivery")) ?? "queue";
-        const messageId =
-          option(parsed, "message-id") ??
-          (deps.randomUUID ? deps.randomUUID() : crypto.randomUUID());
-        const fromRun = option(parsed, "from-run");
-        await withClient(async ({ client }) => {
-          const result = await client.send(runId, agentId, {
-            prompt,
-            delivery,
-            messageId,
-            ...(fromRun !== undefined ? { fromRun } : {}),
-          });
-          const receipt =
-            result && typeof result === "object" && "receipt" in result
-              ? (result as { receipt?: unknown }).receipt
-              : undefined;
-          writeJson(
-            context.stdout,
-            {
-              runId,
-              agentId,
-              delivery,
-              messageId,
-              receipt: receipt ?? null,
-            },
-            context.compact,
-          );
+    case "send": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const agentId = requirePositional(parsed, 1, "agent ID");
+      const prompt = await resolveMessage(parsed, deps);
+      const delivery = parseDelivery(option(parsed, "delivery")) ?? "queue";
+      const messageId =
+        option(parsed, "message-id") ??
+        (deps.randomUUID ? deps.randomUUID() : crypto.randomUUID());
+      const fromRun = option(parsed, "from-run");
+      await withClient(async ({ client }) => {
+        const result = await client.send(runId, agentId, {
+          prompt,
+          delivery,
+          messageId,
+          ...(fromRun !== undefined ? { fromRun } : {}),
         });
-        return 0;
-      }
-
-      case "seal": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        await withClient(async ({ client }) => {
-          const result = await client.seal(runId);
-          writeJson(
-            context.stdout,
-            result ?? { runId, sealed: true },
-            context.compact,
-          );
-        });
-        return 0;
-      }
-
-      case "cancel": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        await withClient(async ({ client }) => {
-          const result = await client.cancel(runId);
-          writeJson(
-            context.stdout,
-            result ?? { runId, cancelled: true },
-            context.compact,
-          );
-        });
-        return 0;
-      }
-
-      case "resume": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const agentId = requirePositional(parsed, 1, "agent ID");
-        const prompt = option(parsed, "message");
-        if (prompt !== undefined && prompt.length === 0) {
-          throw new UsageError("--message cannot be empty");
-        }
-        await withClient(async ({ client }) => {
-          const result = await client.resume(
-            runId,
-            agentId,
-            prompt !== undefined ? { prompt } : {},
-          );
-          writeJson(
-            context.stdout,
-            result ?? { runId, agentId, resumed: true },
-            context.compact,
-          );
-        });
-        return 0;
-      }
-
-      case "providers": {
-        const loaded = await getConfig();
-        const defaultProfile = selectedProfile(loaded);
-        const summaries = profileSummaries(loaded.config, defaultProfile, env);
+        const receipt =
+          result && typeof result === "object" && "receipt" in result
+            ? (result as { receipt?: unknown }).receipt
+            : undefined;
         writeJson(
           context.stdout,
           {
-            config: loaded.path ?? null,
-            defaultProfile: defaultProfile ?? null,
-            profiles: summaries,
+            runId,
+            agentId,
+            delivery,
+            messageId,
+            receipt: receipt ?? null,
           },
           context.compact,
         );
-        return 0;
-      }
+      });
+      return 0;
+    }
 
-      case "doctor": {
-        const loaded = await getConfig();
-        const doctor = deps.runDoctor ?? runDoctor;
-        const result = await doctor({
-          config: loaded.config,
-          ...(loaded.path !== undefined ? { configPath: loaded.path } : {}),
-          cwd,
-          env,
-          ...(option(parsed, "profile") !== undefined
-            ? { profile: option(parsed, "profile") }
-            : {}),
-          ...(option(parsed, "socket") !== undefined
-            ? { socket: option(parsed, "socket") }
-            : {}),
-          requireServer: parsed.flags.has("require-server"),
-          noProvider: parsed.flags.has("no-provider"),
-          connect,
-        });
-        writeJson(context.stdout, result, context.compact);
-        return result.ok ? 0 : 5;
-      }
-
-      case "limits": {
-        const group = option(parsed, "group");
-        await withClient(async ({ client }) => {
-          const limits = await client.limits();
-          writeJson(
-            context.stdout,
-            filterLimits(limits, group),
-            context.compact,
-          );
-        });
-        return 0;
-      }
-
-      case "board": {
-        const boardCommand = deps.boardCommand ?? runBoardCommand;
-        // Board stays independent of config loading and the daemon. It scopes
-        // itself to the selected local repository and owns its linkage file.
-        const result = await boardCommand({ args: parsed, cwd, env });
+    case "seal": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      await withClient(async ({ client }) => {
+        const result = await client.seal(runId);
         writeJson(
           context.stdout,
-          result === undefined ? { ok: true } : result,
+          result ?? { runId, sealed: true },
           context.compact,
         );
-        return 0;
-      }
-
-      case "output": {
-        const runId = requirePositional(parsed, 0, "run ID");
-        const artifactId = requirePositional(parsed, 1, "artifact ID");
-        const destination = option(parsed, "to") ?? option(parsed, "out");
-        await withClient(async ({ client }) => {
-          const result = await client.output(runId, artifactId);
-          await emitArtifact(result, {
-            stdout: context.stdout,
-            ...(destination === undefined ? {} : { to: destination }),
-            cwd,
-            compact: context.compact,
-          });
-        });
-        return 0;
-      }
-
-      default:
-        throw new UsageError(
-          `unknown command "${command}"`,
-          "run agentflow --help",
-        );
+      });
+      return 0;
     }
-  } catch (error) {
-    stderr.write(formatError(error, debug));
-    return exitCodeFor(error);
+
+    case "cancel": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      await withClient(async ({ client }) => {
+        const result = await client.cancel(runId);
+        writeJson(
+          context.stdout,
+          result ?? { runId, cancelled: true },
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "resume": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const agentId = requirePositional(parsed, 1, "agent ID");
+      const prompt = option(parsed, "message");
+      if (prompt !== undefined && prompt.length === 0) {
+        throw new UsageError("--message cannot be empty");
+      }
+      await withClient(async ({ client }) => {
+        const result = await client.resume(
+          runId,
+          agentId,
+          prompt !== undefined ? { prompt } : {},
+        );
+        writeJson(
+          context.stdout,
+          result ?? { runId, agentId, resumed: true },
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "providers": {
+      const loaded = await getConfig();
+      const defaultProfile = selectedProfile(loaded);
+      const summaries = profileSummaries(loaded.config, defaultProfile, env);
+      writeJson(
+        context.stdout,
+        {
+          config: loaded.path ?? null,
+          defaultProfile: defaultProfile ?? null,
+          profiles: summaries,
+        },
+        context.compact,
+      );
+      return 0;
+    }
+
+    case "doctor": {
+      const loaded = await getConfig();
+      const doctor = deps.runDoctor ?? runDoctor;
+      const result = await doctor({
+        config: loaded.config,
+        ...(loaded.path !== undefined ? { configPath: loaded.path } : {}),
+        cwd,
+        env,
+        ...(option(parsed, "profile") !== undefined
+          ? { profile: option(parsed, "profile") }
+          : {}),
+        ...(option(parsed, "socket") !== undefined
+          ? { socket: option(parsed, "socket") }
+          : {}),
+        requireServer: parsed.flags.has("require-server"),
+        noProvider: parsed.flags.has("no-provider"),
+        connect,
+      });
+      writeJson(context.stdout, result, context.compact);
+      return result.ok ? 0 : 5;
+    }
+
+    case "limits": {
+      const group = option(parsed, "group");
+      await withClient(async ({ client }) => {
+        const limits = await client.limits();
+        writeJson(context.stdout, filterLimits(limits, group), context.compact);
+      });
+      return 0;
+    }
+
+    case "board": {
+      const boardCommand = deps.boardCommand ?? runBoardCommand;
+      // Board stays independent of config loading and the daemon. It scopes
+      // itself to the selected local repository and owns its linkage file.
+      const result = await boardCommand({ args: parsed, cwd, env });
+      writeJson(
+        context.stdout,
+        result === undefined ? { ok: true } : result,
+        context.compact,
+      );
+      return 0;
+    }
+
+    case "output": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      const artifactId = requirePositional(parsed, 1, "artifact ID");
+      const destination = option(parsed, "to") ?? option(parsed, "out");
+      await withClient(async ({ client }) => {
+        const result = await client.output(runId, artifactId);
+        await emitArtifact(result, {
+          stdout: context.stdout,
+          ...(destination === undefined ? {} : { to: destination }),
+          cwd,
+          compact: context.compact,
+        });
+      });
+      return 0;
+    }
+
+    default:
+      throw new UsageError(
+        `unknown command "${command}"`,
+        "run agentflow --help",
+      );
   }
 }
 

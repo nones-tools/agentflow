@@ -1,0 +1,83 @@
+name: Contribution proposal
+description: Propose a provider, strategy, module or other public change
+title: "proposal: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to agree on scope and the public contract before a large
+        implementation. Read [CONTRIBUTING.md](https://github.com/nones-tools/agentflow/blob/main/CONTRIBUTING.md)
+        and the relevant guide under `docs/` first. Remove credentials and
+        private data from all examples.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Contribution type
+      options:
+        - Provider adapter
+        - Strategy
+        - Server module
+        - Core, CLI or shared contract
+        - Documentation or skill
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and use case
+      description: What should become possible, and for whom?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the command, configuration, API or module interaction you expect.
+    validations:
+      required: true
+  - type: textarea
+    id: contract
+    attributes:
+      label: Contract and package impact
+      description: Which shared names or shapes in `docs/contracts.md` change? Proposed workspace, package name and exports for a provider, strategy or module?
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Boundaries
+      description: Explain scheduling, persistence, credentials and provider-specific behavior. Strategies must stay provider-neutral; modules stay opt-in and receive trusted context only.
+    validations:
+      required: true
+  - type: textarea
+    id: testing
+    attributes:
+      label: Verification plan
+      description: How will this be tested offline with deterministic synthetic inputs?
+    validations:
+      required: true
+  - type: textarea
+    id: docs
+    attributes:
+      label: Docs, examples and skills
+      description: Which README, `docs/` page, example or skill must change in the same pull request?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I read CONTRIBUTING.md, SPEC.md and the relevant contract or module guide.
+          required: true
+        - label: I understand this proposal does not reserve a package name or release.
+          required: true
+        - label: I removed credentials, tokens and private data from this proposal.
+          required: true

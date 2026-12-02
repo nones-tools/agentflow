@@ -178,6 +178,22 @@ describe("CLI dispatch", () => {
     expect(result.stderr).toBe("");
   });
 
+  test("doctor forwards the known --no-provider flag", async () => {
+    let received: { noProvider?: boolean; requireServer?: boolean } = {};
+    const result = await invoke({
+      argv: ["doctor", "--no-provider"],
+      deps: {
+        runDoctor: async (options) => {
+          received = options;
+          return { ok: true, checks: [] };
+        },
+      },
+    });
+    expect(result.code).toBe(0);
+    expect(received.noProvider).toBe(true);
+    expect(received.requireServer).toBe(false);
+  });
+
   test("serve starts first and reports the actual ready socket", async () => {
     const calls: string[] = [];
     const stderr = collector();

@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-beads",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Narrow local Beads board integration and optional AgentFlow server module",
   "type": "module",
   "main": "./src/index.ts",
@@ -40,5 +40,9 @@
   },
   "dependencies": {
     "@nones/agentflow-core": "workspace:^"
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/nones-tools/agentflow/issues"
+  },
+  "license": "MIT"
 }

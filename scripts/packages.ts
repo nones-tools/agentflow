@@ -18,6 +18,7 @@ interface Manifest {
   name: string;
   version: string;
   private?: boolean;
+  license?: string;
   dependencies?: Record<string, string>;
   exports: Record<string, string | Record<string, string>>;
   bin?: Record<string, string>;
@@ -82,7 +83,7 @@ async function dependencyClosure(names: string[]) {
     for (const dependency of Object.keys(
       workspace.manifest.dependencies ?? {},
     )) {
-      await visit(dependency);
+      if (workspaces.has(dependency)) await visit(dependency);
     }
     visiting.delete(name);
     found.set(name, workspace);
@@ -131,6 +132,24 @@ export async function readArchive(
   }
   assertManifest(manifest, expected.name);
 
+  if (!entries.get("package/README.md")?.size) {
+    throw new Error(`${expected.name}: missing package README.md`);
+  }
+  if (manifest.license !== expected.license) {
+    throw new Error(
+      `${expected.name}: packed license does not match package.json`,
+    );
+  }
+  if (
+    expected.license &&
+    (await entries.get("package/LICENSE")?.text()) !==
+      (await Bun.file(new URL("LICENSE", root)).text())
+  ) {
+    throw new Error(
+      `${expected.name}: package must contain the repository LICENSE`,
+    );
+  }
+
   for (const file of entries.keys()) {
     if (
       !/^package\/(?:package\.json$|(?:src|bin)\/|(?:readme|licen[cs]e|notice|changes|changelog|history)(?:\.|$))/i.test(
@@ -166,9 +185,12 @@ export async function readArchive(
     );
   }
   for (const [name, range] of Object.entries(manifest.dependencies ?? {})) {
-    const configured = expected.dependencies?.[name];
-    const { manifest: dependency } = await readWorkspace(name);
-    if (configured !== "workspace:^" || range !== `^${dependency.version}`) {
+    const configured = expected.dependencies?.[name] ?? "";
+    const valid = workspaces.has(name)
+      ? configured === "workspace:^" &&
+        range === `^${(await readWorkspace(name)).manifest.version}`
+      : range === configured && Bun.semver.satisfies(configured, configured);
+    if (!valid) {
       throw new Error(
         `${manifest.name}: invalid packed range ${name}@${range}`,
       );

@@ -1,11 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  assertKnownOptions,
-  allOptions,
-  option,
-  parseArgv,
-  parseIntegerOption,
-} from "../src/args";
+import { allOptions, option, parseArgv, parseIntegerOption } from "../src/args";
 import { UsageError } from "../src/errors";
 
 describe("argument parser", () => {
@@ -51,8 +45,44 @@ describe("argument parser", () => {
     expect(() => parseArgv(["status", "--config"])).toThrow(UsageError);
     expect(() => parseArgv(["status", "-x"])).toThrow(UsageError);
 
-    const parsed = parseArgv(["status", "run-1", "--bogus", "value"]);
-    expect(() => assertKnownOptions(parsed, {})).toThrow(UsageError);
+    expect(() => parseArgv(["status", "run-1", "--bogus", "value"])).toThrow(
+      UsageError,
+    );
+  });
+
+  test("does not consume another flag as a missing option value", () => {
+    expect(() =>
+      parseArgv(["send", "run-1", "agent-1", "--message", "--stdin"]),
+    ).toThrow("option --message requires a value");
+    const literal = parseArgv([
+      "send",
+      "run-1",
+      "agent-1",
+      "--message=--stdin",
+    ]);
+    expect(option(literal, "message")).toBe("--stdin");
+    expect(literal.flags.has("stdin")).toBe(false);
+  });
+
+  test("normalizes long option underscores but keeps the terminator literal", () => {
+    const parsed = parseArgv(["runs", "--state_dir", "/tmp/state"]);
+    expect(option(parsed, "state-dir")).toBe("/tmp/state");
+
+    const literal = parseArgv(["runs", "--", "--state_dir"]);
+    expect(literal.positionals).toEqual(["--state_dir"]);
+    expect(option(literal, "state-dir")).toBeUndefined();
+
+    const shortLiteral = parseArgv(["runs", "--", "-c=cfg.json"]);
+    expect(shortLiteral.positionals).toEqual(["-c=cfg.json"]);
+    expect(option(shortLiteral, "config")).toBeUndefined();
+  });
+
+  test("keeps --json as a flag except where append requires a payload", () => {
+    expect(parseArgv(["runs", "--json"]).flags.has("json")).toBe(true);
+    expect(
+      option(parseArgv(["append", "run-1", "--json", '{"waves":[]}']), "json"),
+    ).toBe('{"waves":[]}');
+    expect(() => parseArgv(["append", "run-1", "--json"])).toThrow(UsageError);
   });
 
   test("parses bounded integers deterministically", () => {

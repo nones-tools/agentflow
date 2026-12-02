@@ -36,5 +36,9 @@
   },
   "dependencies": {
     "@nones/agentflow-core": "workspace:^"
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/nones-tools/agentflow/issues"
+  },
+  "license": "MIT"
 }

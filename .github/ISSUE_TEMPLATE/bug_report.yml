@@ -1,0 +1,92 @@
+name: Bug report
+description: Report a reproducible AgentFlow defect
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Use synthetic, reduced reproductions and remove
+        credentials, tokens, cookies, private paths and personal data before
+        submitting.
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: What failed, in one or two sentences?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `agentflow --version` and the affected package versions.
+      placeholder: agentflow 0.1.0; @nones/agentflow-opencode 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI or configuration
+        - Core runtime or socket client
+        - OpenCode provider
+        - Agent strategy
+        - Workflow strategy
+        - Goal strategy
+        - Beads module or board
+        - Documentation or skills
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use made-up IDs, a local endpoint and the smallest script or config that shows the problem.
+      placeholder: |
+        1. Start a daemon with a synthetic config.
+        2. Run the reduced script.
+        3. Observe the result.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exact error and exit code when available.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Bun version, operating system and whether a local mock or a real local service was used.
+      placeholder: Bun 1.4.5; macOS 15; local mock on 127.0.0.1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Prefer `AGENTFLOW_DEBUG=1` stderr. Redact secrets and personal data.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: I removed credentials, tokens, cookies and personal or private data.
+          required: true
+        - label: This report does not contain a live credential or an unreduced production trace.
+          required: true

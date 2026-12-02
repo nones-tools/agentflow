@@ -4,10 +4,12 @@ AgentFlow is a local Bun/TypeScript control plane for running validated
 multi-agent plans against a local provider adapter. The npm package
 `@nones/agentflow` provides the `agentflow` command.
 
-> Status: pre-release. The names below are the intended public npm packages;
-> no version has been published yet. Each Bun workspace is a separate package
-> with its own version and can be released independently. See
-> [docs/release.md](docs/release.md).
+> Status: all seven packages below were first published at `0.1.0`; newer
+> patch releases may still be pending. The checked-out source is the
+> authoritative description of this workspace and can be ahead of npm. Each
+> Bun workspace is a separate package with its own version and can be released
+> independently, so check the version npm installs rather than assuming this
+> checkout and the registry match. See [docs/release.md](docs/release.md).
 
 | Workspace                                                  | Responsibility                                                                           |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -20,8 +22,18 @@ multi-agent plans against a local provider adapter. The npm package
 | `modules/beads` (`@nones/agentflow-beads`)                 | local Beads board integration and optional AgentFlow server module                       |
 
 The root `package.json` declares the workspace globs (`apps/*`, `strategy/*`,
-`providers/*`, `modules/*`) and the Bun version. Runtime dependencies are
-AgentFlow workspace packages.
+`providers/*`, `modules/*`) and the Bun version. The CLI uses Commander for
+argument parsing.
+
+## Documentation
+
+- [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
+- [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
+- [docs/release.md](docs/release.md) — per-package verification, dry-runs and the release workflow.
+- [test/README.md](test/README.md) — the offline, deterministic test harness.
+- [skills/README.md](skills/README.md) — installable agent instructions for workflows, Beads and custom modules.
+- Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [OpenCode provider](providers/opencode/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, contribution paths and test-data rules.
 
 Bun development from the repository root:
 
@@ -40,12 +52,16 @@ the installed `agentflow` command from the packaged `src/main.ts` source. See
 
 ## Install
 
-After the initial npm publication, install the CLI globally with Bun.
+Install the CLI globally with Bun:
 
 ```sh
 bun add --global @nones/agentflow
 agentflow --version
 ```
+
+The version printed by `agentflow --version` is the installed package version;
+compare it with npm before relying on a change that only exists in this
+checkout.
 
 For project scripts, add the packages they import directly. For example,
 `bun add @nones/agentflow @nones/agentflow-beads` installs the server bootstrap
@@ -578,3 +594,7 @@ same-session module continuation, invalid mixed replies, optional explicit call
 caps and the unlimited default, bounded escaped results, read-only/write Beads
 capability and raw command-output redaction. The regression uses a temporary Unix socket and never contacts a
 remote service.
+
+## License
+
+MIT. See [LICENSE](./LICENSE).

@@ -10,7 +10,7 @@
     },
     "apps/cli": {
       "name": "@nones/agentflow",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "bin": {
         "agentflow": "./src/main.ts",
       },
@@ -21,6 +21,7 @@
         "@nones/agentflow-strategy-agent": "workspace:^",
         "@nones/agentflow-strategy-goal": "workspace:^",
         "@nones/agentflow-strategy-workflow": "workspace:^",
+        "commander": "15.1.0",
       },
     },
     "apps/core": {
@@ -29,7 +30,7 @@
     },
     "modules/beads": {
       "name": "@nones/agentflow-beads",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@nones/agentflow-core": "workspace:^",
       },
@@ -80,6 +81,8 @@
     "@types/node": ["@types/node@26.6.11", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ=="],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
+
+    "commander": ["commander@15.1.0", "", {}, "sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ=="],
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
   }

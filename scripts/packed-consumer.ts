@@ -1,5 +1,11 @@
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import { bun, cliPackage, type PackedPackage } from "./packages";
+import { dirname } from "node:path";
+import { bun, cliPackage, readWorkspace, type PackedPackage } from "./packages";
+
+interface RegistryPackage {
+  bytes: Uint8Array;
+  manifest: { name: string; version: string };
+}
 
 export async function scratch<T>(
   prefix: string,
@@ -17,12 +23,15 @@ export async function installSmoke(
   artifacts: Map<string, PackedPackage>,
   names: string[],
 ) {
+  const packages = await scratch("agentflow-externals", (directory) =>
+    registryPackages(artifacts, directory),
+  );
   const registry = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request, server) {
       const path = new URL(request.url).pathname;
-      const artifact = artifacts.get(
+      const artifact = packages.get(
         decodeURIComponent(path.replace(/^\/(?:tar\/)?/, "")),
       );
       if (!artifact) return new Response("Unknown package", { status: 404 });
@@ -120,6 +129,56 @@ export async function installSmoke(
   } finally {
     registry.stop(true);
   }
+}
+
+async function registryPackages(
+  artifacts: Map<string, PackedPackage>,
+  directory: string,
+): Promise<Map<string, RegistryPackage>> {
+  const packages = new Map<string, RegistryPackage>(artifacts);
+  // Serve installed npm packages through the same loopback registry as the
+  // workspace tarballs. The packed consumer does not use a public registry.
+  for (const artifact of artifacts.values()) {
+    for (const [name, version] of Object.entries(
+      artifact.manifest.dependencies ?? {},
+    )) {
+      if (artifacts.has(name)) continue;
+      const installed = packages.get(name);
+      if (installed?.manifest.version === version) continue;
+      if (installed)
+        throw new Error(`Conflicting fixture versions for ${name}`);
+
+      const workspace = await readWorkspace(artifact.manifest.name);
+      const manifestFile = Bun.resolveSync(
+        `${name}/package.json`,
+        workspace.directory,
+      );
+      const manifest = (await Bun.file(
+        manifestFile,
+      ).json()) as RegistryPackage["manifest"];
+      if (manifest.name !== name || manifest.version !== version) {
+        throw new Error(
+          `${artifact.manifest.name} must have ${name}@${version} installed to pack-check`,
+        );
+      }
+
+      await bun(
+        [
+          "pm",
+          "pack",
+          "--ignore-scripts",
+          "--quiet",
+          "--destination",
+          directory,
+        ],
+        dirname(manifestFile),
+      );
+      const filename = `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
+      const bytes = await Bun.file(`${directory}/${filename}`).bytes();
+      packages.set(name, { bytes, manifest });
+    }
+  }
+  return packages;
 }
 
 function selected(artifacts: Map<string, PackedPackage>, name: string) {

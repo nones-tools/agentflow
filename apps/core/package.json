@@ -36,5 +36,9 @@
   "scripts": {
     "build": "bun build ./src/index.ts --target=bun --outdir=.tmp/build --packages external",
     "test": "bun test"
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/nones-tools/agentflow/issues"
+  },
+  "license": "MIT"
 }
