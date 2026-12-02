@@ -6,12 +6,15 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -28,14 +31,10 @@ import {
  * daemon or Git state is read or written.
  */
 
-const TMP_ROOT =
-  "/private/var/folders/vs/5s5g_3nj5m5gmjjq0rxlznhr0000gr/T/opencode";
 const roots: string[] = [];
 
 function workspace(): string {
-  const root = join(TMP_ROOT, `af-import-${crypto.randomUUID()}`);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "af-import-"));
   roots.push(root);
   return root;
 }

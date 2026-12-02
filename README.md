@@ -640,6 +640,10 @@ agentflow run examples/nested-pipeline.ts --config examples/agentflow.config.ts
 The [pipeline](examples/nested-pipeline.ts) uses one Codex goal to plan checks,
 runs an OpenCode wave with a goal per worker, then hands the reports to a
 second Codex goal for review. Each run has one provider and its own durable ID.
+If the local OpenCode server exposes AIRun, set `AGENTFLOW_AIRUN_MODEL` to an
+AIRun catalogue ID for the daemon. Select that profile for the whole worker run
+with `AGENTFLOW_WORKER_PROFILE=airun`, or use `profile: "airun"` on individual
+OpenCode agents in the same wave.
 
 Trusted TS/JS configs can register provider, strategy, module and handler
 instances. JSON configs can configure profile data, including

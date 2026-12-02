@@ -32,6 +32,13 @@ inside the worker wave to give each agent its own completion criterion. Pass
 only the task and the evidence it needs. Keep gateway profiles, credential
 references and model IDs in the user's configuration.
 
+When AIRun and OpenCode Go are both configured, use separate OpenCode profiles.
+Pick a profile per agent based on the task, tool requirements and where its
+data may be sent. Agents using different OpenCode profiles can share a wave.
+For example, use the configured Codex Sol profile to plan and review, use an
+AIRun profile for approved corporate work, and use the configured Go Flash
+profile for eligible parallel checks. Respect each profile's configured model.
+
 ## Long-lived runs
 
 Newer CLI builds add operations for long runs. Confirm each with
