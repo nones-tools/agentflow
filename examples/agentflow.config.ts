@@ -1,6 +1,9 @@
 import { defineConfig } from "@nones/agentflow";
 import { createCodexAdapter } from "@nones/agentflow-codex";
 import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { agentStrategy } from "@nones/agentflow-strategy-agent";
+import { goalStrategy } from "@nones/agentflow-strategy-goal";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
 const openCodeAuth = "AGENTFLOW_OPENCODE_AUTH";
 const resolveCredential = (reference: string) =>
@@ -22,6 +25,9 @@ export default defineConfig({
     createCodexAdapter(),
     createOpenCodeAdapter({ resolveCredential }),
   ],
+  // Register only the strategies these examples start. Strategies imported by
+  // a script run on the daemon under the same ID.
+  strategies: [agentStrategy, workflowStrategy, goalStrategy],
   defaultProfile: "worker",
   profiles: {
     orchestrator: {

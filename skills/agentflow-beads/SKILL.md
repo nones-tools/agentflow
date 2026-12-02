@@ -19,7 +19,7 @@ await startServer({
 - Leave `write` unset for `beads.ready` and `beads.show`. Add `write: true` when the assignment requires agents to claim, update, close, or unblock tasks.
 - Give agents the issue ID and evidence expected from their task. Ask agents to use module calls. The attached session instruction gives them the action format and enabled operations.
 - Request one operation per model reply. For example, `{"agentflowTool":{"name":"beads.show","arguments":{"id":"example-123"}}}`. Let the module result arrive in the same session before asking for the next operation or final output. Keep artifact replies separate from module action replies.
-- Omit the module for a server whose agents do not need board access. The human-facing `agentflow board` CLI works separately.
+- Install `@nones/agentflow-beads` only when board access is needed. The human-facing `agentflow board` command uses the package installed in the target project and works separately from module registration in the daemon.
 
 ## Verify as an operator
 

@@ -4,8 +4,8 @@ Local OpenCode V2 HTTP provider adapter for AgentFlow. It connects to a loopback
 OpenCode service, opens native sessions, submits turns and maps completion,
 rate-limit and interruption signals into AgentFlow contracts.
 
-The adapter has no runtime dependencies and keeps structural copies of the
-shared contracts, so importing it never loads `@nones/agentflow-core` or its
+The adapter uses the shared contracts from `@nones/agentflow-core` through
+type-only imports, so importing it never loads core or its
 server.
 
 ## Install

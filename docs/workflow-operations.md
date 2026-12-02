@@ -149,6 +149,13 @@ checkout). `--config` / `$AGENTFLOW_CONFIG` replaces the project layer. Full
 resolution and merge rules are in
 [docs/specs/workflow-operations/local-state.md](specs/workflow-operations/local-state.md).
 
+An executable config registers imported `providers`, `strategies`, and
+optional `modules`. Install those packages where the config can resolve
+them. JSON carries data fields and can inherit an executable global config.
+Programmatic callers can supply the same registrations directly to core.
+Only extension lists declared in a project config replace their inherited
+global lists. Use `[]` for a list the project should clear.
+
 - A JSON config is treated as data. A `.ts`/`.js` config is executable code, so
   an auto-discovered project `.ts`/`.js` config must be trusted before it is
   imported.

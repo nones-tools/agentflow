@@ -5,14 +5,15 @@
  * script seals the run so no further work is admitted.
  *
  * Run with:
- *   agentflow run examples/workflow.ts --config agentflow.config.json
+ *   agentflow run examples/workflow.ts --config examples/agentflow.config.ts
  */
 import type { FlowFacade } from "@nones/agentflow";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
 export default async function workflowExample(flow: FlowFacade) {
   const cwd = process.cwd();
   const run = await flow.start({
-    strategy: "workflow",
+    strategy: workflowStrategy,
     input: {
       waves: [
         {

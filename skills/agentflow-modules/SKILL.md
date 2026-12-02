@@ -5,10 +5,13 @@ description: Build and verify an opt-in AgentFlow server module for Bun and Open
 
 # Author an AgentFlow module
 
-Define the module in trusted Bun code. Give it a unique lowercase ID, concise `instructions`, and namespaced `operations`. Pass the object to `startServer({ modules: [...] })` or core `serve`. Test startup both with the module and with the option omitted.
+Define the module in trusted Bun code using `AgentFlowModule` from
+`@nones/agentflow-core`. Give it a unique lowercase ID, concise `instructions`,
+and namespaced `operations`. Register the object in `createEngine`, core
+`serve`, or the CLI's TS/JS config. Test startup with the module enabled and
+with the option omitted.
 
 ```ts
-import { startServer } from "@nones/agentflow/server";
 import type { AgentFlowModule } from "@nones/agentflow-core";
 
 const runInfo: AgentFlowModule = {
@@ -31,7 +34,7 @@ const runInfo: AgentFlowModule = {
   ],
 };
 
-await startServer({ modules: [runInfo] });
+export default runInfo;
 ```
 
 Use `{"agentflowTool":{"name":"runinfo.current","arguments":{}}}` as the action in a test. Verify `module.tool_call` and `module.tool_result`, then check the next turn uses the same provider session. Keep final artifacts outside the action reply.

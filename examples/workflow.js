@@ -1,7 +1,9 @@
-// Run with: agentflow run examples/workflow.js --config agentflow.config.json
+// Run with: agentflow run examples/workflow.js --config examples/agentflow.config.ts
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
+
 export default async function workflowExample(flow) {
   const run = await flow.start({
-    strategy: "workflow",
+    strategy: workflowStrategy,
     input: {
       waves: [
         {

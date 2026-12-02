@@ -297,7 +297,8 @@ describe("routing: scripts and defaults", () => {
     const seen: unknown[] = [];
     const fn = (flow: {
       start: (request: unknown) => Promise<unknown>;
-    }): Promise<unknown> => flow.start({ task: "t" });
+    }): Promise<unknown> =>
+      flow.start({ strategy: "fixture", input: { task: "t" } });
     const result = await runScript({
       scriptPath: "script.ts",
       cwd: "/repo",
@@ -315,7 +316,8 @@ describe("routing: scripts and defaults", () => {
     });
     expect(seen).toEqual([
       {
-        task: "t",
+        strategy: "fixture",
+        input: { task: "t" },
         name: "nightly",
         projectDir: "/repo",
         invocationId: result.provenance.invocationId,
@@ -342,12 +344,18 @@ describe("routing: scripts and defaults", () => {
       load: (async () => ({
         path: "/repo/script.ts",
         fn: (flow: { start: (request: unknown) => Promise<unknown> }) =>
-          flow.start({ task: "t", name: "mine", projectDir: "/other" }),
+          flow.start({
+            strategy: "fixture",
+            input: { task: "t" },
+            name: "mine",
+            projectDir: "/other",
+          }),
       })) as never,
     });
     expect(seen).toEqual([
       {
-        task: "t",
+        strategy: "fixture",
+        input: { task: "t" },
         name: "mine",
         projectDir: "/other",
         invocationId: result.provenance.invocationId,

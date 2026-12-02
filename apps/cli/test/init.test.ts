@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -66,6 +67,27 @@ function read(path: string): string {
   return readFileSync(path, "utf8");
 }
 
+const REPO_ROOT = resolve(import.meta.dir, "../../..");
+
+/**
+ * Link the workspace packages the generated config and script import, the way
+ * a project that ran `bun add -D` would resolve them. The generated files stay
+ * exactly what a user receives; only module resolution is supplied here.
+ */
+function linkStarterPackages(project: string): void {
+  const scope = join(project, "node_modules", "@nones");
+  mkdirSync(scope, { recursive: true });
+  const packages: Record<string, string> = {
+    agentflow: "apps/cli",
+    "agentflow-core": "apps/core",
+    "agentflow-opencode": "providers/opencode",
+    "agentflow-strategy-workflow": "strategy/workflow",
+  };
+  for (const [name, directory] of Object.entries(packages)) {
+    symlinkSync(join(REPO_ROOT, directory), join(scope, name), "dir");
+  }
+}
+
 function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -99,34 +121,57 @@ describe("agentflow init", () => {
     expect(config).toContain("agentDefaults");
     expect(config).toContain("subagents");
     expect(config).toContain("reviewer");
-    expect(config).toContain("profiles: {}");
+    expect(config).toContain('defaultProfile: "local"');
+    expect(config).toContain("providers: [createOpenCodeAdapter()]");
+    expect(config).toContain("strategies: [workflowStrategy]");
     expect(config).toContain(
-      'import type { CliConfig } from "@nones/agentflow";',
+      'import { createOpenCodeAdapter } from "@nones/agentflow-opencode";',
     );
-    expect(config).toContain("} satisfies CliConfig;");
     expect(config).toContain(
-      '// import { createBeadsModule } from "@nones/agentflow/modules/beads";',
+      'import { workflowStrategy } from "@nones/agentflow-strategy-workflow";',
     );
+    expect(config).toContain("bun add -D @nones/agentflow");
+    expect(config).not.toContain("goalStrategy");
+    expect(config).not.toContain("createBeadsModule");
+    linkStarterPackages(cwd);
     const loaded = await import(join(cwd, "agentflow.ts"));
     expect(Object.keys(loaded.default).sort()).toEqual([
       "agentDefaults",
+      "defaultProfile",
       "profiles",
+      "providers",
+      "strategies",
       "subagents",
     ]);
     expect(loaded.default.subagents.reviewer).toBeDefined();
+    expect(
+      loaded.default.providers.map((entry: { id: string }) => entry.id),
+    ).toEqual(["opencode"]);
+    expect(
+      loaded.default.strategies.map((entry: { id: string }) => entry.id),
+    ).toEqual(["workflow"]);
 
     const workflow = read(join(cwd, "workflow.ts"));
     expect(workflow).toContain(
       'import type { FlowFacade } from "@nones/agentflow";',
     );
+    expect(workflow).toContain(
+      'import { workflowStrategy } from "@nones/agentflow-strategy-workflow";',
+    );
     expect(workflow).toContain('preset: "reviewer"');
-    expect(workflow).toContain('strategy: "workflow"');
+    expect(workflow).toContain("strategy: workflowStrategy");
+    expect(workflow).not.toContain('strategy: "workflow"');
     expect(workflow).toContain('waitWave(runId, "review", {');
     expect(workflow).toContain("timeoutMs: 10 * 60_000");
 
     const guide = read(join(cwd, ".agentflow/AGENTS.md"));
     expect(guide).toContain("# AgentFlow project guide");
     expect(guide).toContain("workflow.ts");
+    expect(guide).toContain(
+      "bun add -D @nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow",
+    );
+    expect(guide).toContain("providers: [createOpenCodeAdapter()]");
+    expect(guide).toContain("strategies: [workflowStrategy]");
 
     const instructions = read(join(cwd, "AGENTS.md"));
     expect(count(instructions, BEGIN)).toBe(1);
@@ -139,13 +184,19 @@ describe("agentflow init", () => {
     const js = await init(jsDir, "--format", "js");
     expect(js.code).toBe(0);
     expect(js.result.format).toBe("js");
-    expect(read(join(jsDir, "agentflow.js"))).toContain("export default {");
+    expect(read(join(jsDir, "agentflow.js"))).toContain(
+      "export default defineConfig({",
+    );
     expect(read(join(jsDir, "workflow.js"))).not.toContain("import type");
     expect(read(join(jsDir, "workflow.js"))).toContain('preset: "reviewer"');
+    linkStarterPackages(jsDir);
     const jsConfig = await import(join(jsDir, "agentflow.js"));
     expect(Object.keys(jsConfig.default).sort()).toEqual([
       "agentDefaults",
+      "defaultProfile",
       "profiles",
+      "providers",
+      "strategies",
       "subagents",
     ]);
     expect(jsConfig.default.subagents.reviewer).toBeDefined();
@@ -158,9 +209,11 @@ describe("agentflow init", () => {
     const parsed = JSON.parse(read(join(jsonDir, "agentflow.json")));
     expect(Object.keys(parsed).sort()).toEqual([
       "agentDefaults",
+      "defaultProfile",
       "profiles",
       "subagents",
     ]);
+    expect(parsed.profiles.local.adapter).toBe("opencode");
     expect(parsed.subagents.reviewer.settings.contextFiles).toEqual([
       "./.agentflow/AGENTS.md",
     ]);
@@ -313,7 +366,10 @@ describe("agentflow init", () => {
     const result = JSON.parse(stdout);
     expect(result.ok).toBe(true);
     expect(result.format).toBe("json");
-    expect(read(join(cwd, "agentflow.json"))).toContain('"profiles": {}');
+    const config = JSON.parse(read(join(cwd, "agentflow.json")));
+    expect(config.profiles.local.adapter).toBe("opencode");
+    expect(config.providers).toBeUndefined();
+    expect(config.strategies).toBeUndefined();
     expect(read(join(cwd, "workflow.js"))).toContain("starterWorkflow");
   });
 

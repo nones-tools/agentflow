@@ -233,6 +233,11 @@ export interface TurnResult {
   artifacts?: Record<string, unknown>;
 }
 
+export interface ProviderEvent {
+  type: string;
+  data?: unknown;
+}
+
 export interface TurnRequest {
   sessionId: string;
   turnId: string;
@@ -243,7 +248,7 @@ export interface TurnRequest {
   receipt?: string;
   onReceipt?: (id: string, nativeSessionId?: string) => void;
   sessionConfiguration?: SessionConfiguration;
-  onEvent?: (event: { type: string; data?: unknown }) => void;
+  onEvent?: (event: ProviderEvent) => void;
 }
 
 export interface SendRequest {

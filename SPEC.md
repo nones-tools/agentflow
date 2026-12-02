@@ -15,13 +15,13 @@ Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/J
 - `modules/beads`: optional Beads module and local board SDK.
 - `skills/`: installable agent instructions for workflow authoring, Beads and custom modules.
 
-Packages are Bun workspaces written in TypeScript. `@nones/agentflow` provides the CLI and server bootstrap. Core, each strategy, the provider and the module have their own npm packages and versions. Import across workspaces by package name and use extensionless internal import specifiers. Each package ships source and explicit exports. Use Bun for CLI, examples, formatting, verification, packaging and packed-consumer smoke tests. Node/npm are limited to the CI npm OIDC/provenance step; CI has no npm token or fallback. CI selects and validates one workspace per npm publication. The CLI script loader evaluates trusted files client-side. IPC accepts validated data.
+Packages are Bun workspaces written in TypeScript. `@nones/agentflow-core` is a dependency-free SDK with the engine and integration contracts. `@nones/agentflow` is a CLI and bootstrap on top of core. The project explicitly registers its provider, strategy and module packages, or supplies its own implementations to core. Import across workspaces by package name and use extensionless internal import specifiers. Each package ships source and explicit exports. Use Bun for development and verification. Registry writes run in CI with npm OIDC and provenance. The CLI script loader evaluates trusted files client-side. IPC accepts serialized data and strategy IDs.
 
 ## Release and versioning
 
-Each workspace is a separate npm package with its own version and can be released independently. Do not introduce a root lockstep version, coordinated tag or all-package publish. A release run validates, packs and install-smoke-tests exactly one workspace. The split verify/release workflow shape follows `nones-tools/nones-mcp`, adapted to per-package releases.
+The eight npm packages share a release version and exact internal dependency versions. The release workflow validates and packs all eight from one commit, submits the set to npm in dependency order, and records the archives in a single GitHub release.
 
-Development and local verification use Bun after `bun install --frozen-lockfile`. Consumers install published packages from npm. See [the release guide](docs/release.md) for automation, exact dry-run commands, and per-package workflow inputs. npm Trusted Publisher bindings are owner-side package settings. A new package may require an authorized manual bootstrap publication of a verified tarball before binding.
+Development and local verification use Bun after `bun install --frozen-lockfile`. Consumers install their chosen packages from npm. See [the release guide](docs/release.md) for automation and dry-runs. npm Trusted Publisher bindings are owner-side package settings. A new package may require an authorized manual bootstrap publication of a verified tarball before binding.
 
 ## Runtime invariants
 

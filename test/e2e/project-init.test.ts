@@ -1,17 +1,46 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "@nones/agentflow/server";
-import type { ProviderAdapter } from "@nones/agentflow-core";
+import type { AgentFlowModule, ProviderAdapter } from "@nones/agentflow-core";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
 const cli = Bun.fileURLToPath(
   new URL("../../apps/cli/src/main.ts", import.meta.url),
 );
+const REPO_ROOT = Bun.fileURLToPath(new URL("../..", import.meta.url));
+
+/**
+ * Resolve the packages the initialized project imports, the way a project that
+ * ran `bun add -D` would. The generated files themselves stay untouched.
+ */
+async function linkStarterPackages(project: string): Promise<void> {
+  const scope = join(project, "node_modules", "@nones");
+  await mkdir(scope, { recursive: true });
+  const packages: Record<string, string> = {
+    agentflow: "apps/cli",
+    "agentflow-core": "apps/core",
+    "agentflow-opencode": "providers/opencode",
+    "agentflow-strategy-workflow": "strategy/workflow",
+  };
+  for (const [name, directory] of Object.entries(packages)) {
+    await symlink(join(REPO_ROOT, directory), join(scope, name), "dir");
+  }
+}
+
+const fixtureModule: AgentFlowModule = {
+  id: "fixture",
+  instructions: "Fixture module instructions. Leave the project unchanged.",
+  operations: [],
+};
 
 test.each(["ts", "js", "json"])(
-  "init %s produces a runnable workflow with the configured reviewer preset",
+  "init %s produces a runnable workflow with registered extensions",
   async (format) => {
-    const root = await realpath(await mkdtemp("/tmp/agentflow-init-test-"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "agentflow-init-test-")),
+    );
     const home = join(root, "home");
     const cwd = join(root, "project");
     const socketPath = join(root, "daemon.sock");
@@ -23,7 +52,7 @@ test.each(["ts", "js", "json"])(
     let daemon: Awaited<ReturnType<typeof startServer>> | undefined;
     let instructions: string | undefined;
     const provider: ProviderAdapter = {
-      id: "fixture",
+      id: "opencode",
       async open() {
         return "local-session";
       },
@@ -63,15 +92,9 @@ test.each(["ts", "js", "json"])(
 
     try {
       await mkdir(cwd);
-      await mkdir(home, { mode: 0o700 });
-      await Bun.write(
-        join(home, "config", "agentflow.json"),
-        JSON.stringify({
-          defaultProfile: "local",
-          profiles: { local: { adapter: "fixture" } },
-        }),
-      );
+      await mkdir(home, { recursive: true, mode: 0o700 });
       await run("init", "--format", format);
+      await linkStarterPackages(cwd);
       if (format !== "json")
         await run("config", "trust", `./agentflow.${format}`);
 
@@ -79,7 +102,14 @@ test.each(["ts", "js", "json"])(
         cwd,
         env,
         socketPath,
+        // The generated TS/JS config imports the real OpenCode adapter and
+        // workflow strategy. This fake instance uses the same adapter ID, so
+        // the turn is served locally and never touches the network. The JSON
+        // project config is data only, so the strategy is registered here and
+        // proves explicit registration still works.
         providers: [provider],
+        ...(format === "json" ? { strategies: [workflowStrategy] } : {}),
+        modules: [fixtureModule],
       });
       const output = await run(
         "run",
@@ -90,10 +120,11 @@ test.each(["ts", "js", "json"])(
         agents: [{ id: "reviewer", result: { text: "Fixture review" } }],
       });
       expect(instructions).toContain("AgentFlow project guide");
+      expect(instructions).toContain("Fixture module instructions");
     } finally {
       await daemon?.close();
       await rm(root, { recursive: true, force: true });
     }
   },
-  15_000,
+  20_000,
 );

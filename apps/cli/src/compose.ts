@@ -240,6 +240,24 @@ export async function composeProviders(
   };
 }
 
+/**
+ * Guidance only: the CLI never imports these packages on a profile's behalf.
+ * Provider instances are registered explicitly by a trusted TS/JS config or
+ * programmatic options.
+ */
+const PROVIDER_SETUP: Readonly<
+  Record<string, { package: string; factory: string }>
+> = {
+  opencode: {
+    package: "@nones/agentflow-opencode",
+    factory: "createOpenCodeAdapter",
+  },
+  codex: {
+    package: "@nones/agentflow-codex",
+    factory: "createCodexAdapter",
+  },
+};
+
 export async function createAdapters(
   adapterIds: readonly string[],
   options: AdapterCompositionOptions = {},
@@ -247,7 +265,6 @@ export async function createAdapters(
   const configured = new Map(
     (options.providers ?? []).map((adapter) => [adapter.id, adapter]),
   );
-  const env = options.env ?? Bun.env;
   const adapters = new Map<string, Record<string, unknown>>();
   for (const id of adapterIds) {
     const instance = configured.get(id);
@@ -255,40 +272,21 @@ export async function createAdapters(
       adapters.set(id, instance as unknown as Record<string, unknown>);
       continue;
     }
-    const specifier =
-      id === "opencode"
-        ? "@nones/agentflow-opencode"
-        : id === "codex"
-          ? "@nones/agentflow-codex"
-          : undefined;
-    if (specifier === undefined) {
-      throw new ProviderError(
-        `unsupported provider adapter "${id}"`,
-        "configure a provider instance or select opencode or codex",
-      );
-    }
-    const exportName =
-      id === "opencode" ? "createOpenCodeAdapter" : "createCodexAdapter";
-    try {
-      const provider: Record<string, unknown> = await import(specifier);
-      const create = provider[exportName];
-      if (typeof create !== "function")
-        throw new Error(`${specifier} does not export ${exportName}`);
-      const adapter = create({
-        id,
-        resolveCredential: (ref: unknown) =>
-          resolveCredentialReference(ref, env),
-      });
-      if (!adapter || typeof adapter !== "object")
-        throw new Error("factory returned no adapter");
-      adapters.set(id, adapter as Record<string, unknown>);
-    } catch (error) {
-      throw new ProviderError(
-        `cannot create adapter "${id}": ${message(error)}`,
-      );
-    }
+    throw new ProviderError(
+      `provider adapter "${id}" is not registered`,
+      providerSetupHint(id),
+    );
   }
   return adapters;
+}
+
+function providerSetupHint(id: string): string {
+  const known = PROVIDER_SETUP[id];
+  const template =
+    known === undefined
+      ? `install the provider package that exports an adapter with id "${id}"`
+      : `bun add ${known.package}, then register providers: [${known.factory}(...)]`;
+  return `${template} in a trusted TS/JS config (or pass providers to startServer/composeProviders) and select the adapter with a profile`;
 }
 
 /**
@@ -315,40 +313,14 @@ export function resolveCredentialReference(
 export async function createStrategies(
   configured: readonly Strategy[] = [],
 ): Promise<Record<string, unknown>[]> {
-  const modules = await Promise.all([
-    importStrategy("@nones/agentflow-strategy-agent", "agentStrategy"),
-    importStrategy("@nones/agentflow-strategy-workflow", "workflowStrategy"),
-    importStrategy("@nones/agentflow-strategy-goal", "goalStrategy"),
-  ]);
-  const strategies = new Map(
-    modules.map((strategy) => [strategy.id, strategy]),
-  );
+  // Only explicitly registered strategies reach the engine. The CLI never
+  // imports strategy packages on its own; a project registers the instances it
+  // wants (for example `workflowStrategy`) in a trusted TS/JS config.
+  const strategies = new Map<string, Record<string, unknown>>();
   for (const strategy of configured) {
     strategies.set(strategy.id, strategy as unknown as Record<string, unknown>);
   }
   return [...strategies.values()];
-}
-
-async function importStrategy(
-  specifier: string,
-  exportName: "agentStrategy" | "workflowStrategy" | "goalStrategy",
-): Promise<Record<string, unknown>> {
-  let module: Record<string, unknown>;
-  try {
-    module = (await import(specifier)) as Record<string, unknown>;
-  } catch (error) {
-    throw new CliError(`${specifier} is not available: ${message(error)}`, {
-      code: "RUNTIME",
-      hint: "install workspace packages with bun install",
-    });
-  }
-  const strategy = module[exportName];
-  if (!strategy || typeof strategy !== "object") {
-    throw new CliError(`${specifier} does not export ${exportName}`, {
-      code: "RUNTIME",
-    });
-  }
-  return strategy as Record<string, unknown>;
 }
 
 export async function importCore(): Promise<Record<string, unknown>> {

@@ -4,9 +4,10 @@
  * The CLI `serve` command is the normal entrypoint; this script shows the same
  * composition from a trusted TS file, including an opt-in Beads module:
  *
- *   bun examples/server.ts examples/agentflow.config.json /path/to/beads-repo
- *   bun examples/server.ts examples/agentflow.config.json /path/to/beads-repo --beads-write
+ *   bun examples/server.ts examples/agentflow.config.ts /path/to/beads-repo
+ *   bun examples/server.ts examples/agentflow.config.ts /path/to/beads-repo --beads-write
  *
+ * The config registers the provider adapters and strategies this project uses.
  * With no repository argument no module is passed, so agents get no module
  * instructions, permissions or tools.
  */

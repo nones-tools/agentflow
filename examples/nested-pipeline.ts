@@ -1,12 +1,21 @@
-import type { FlowFacade, RunRequest, RunSnapshot } from "@nones/agentflow";
-import { goalAgent, parseGoalReply } from "@nones/agentflow-strategy-goal";
+import type {
+  FlowFacade,
+  RunSnapshot,
+  ScriptRunRequest,
+} from "@nones/agentflow";
+import {
+  goalAgent,
+  goalStrategy,
+  parseGoalReply,
+} from "@nones/agentflow-strategy-goal";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
 const orchestrator = Bun.env.AGENTFLOW_ORCHESTRATOR_PROFILE ?? "orchestrator";
 const worker = Bun.env.AGENTFLOW_WORKER_PROFILE ?? "worker";
 
 async function complete(
   flow: FlowFacade,
-  request: RunRequest,
+  request: ScriptRunRequest,
 ): Promise<RunSnapshot> {
   const run = await flow.start(request);
   await flow.seal(run.id);
@@ -64,7 +73,7 @@ export default async function nestedPipeline(flow: FlowFacade) {
   const cwd = process.cwd();
   const planning = await complete(flow, {
     name: "codex-plan",
-    strategy: "goal",
+    strategy: goalStrategy,
     profile: orchestrator,
     input: {
       goal: "Plan up to three independent read-only checks of this repository's build and test setup.",
@@ -85,7 +94,7 @@ export default async function nestedPipeline(flow: FlowFacade) {
 
   const workers = await complete(flow, {
     name: "opencode-review",
-    strategy: "workflow",
+    strategy: workflowStrategy,
     profile: worker,
     input: {
       waves: [
@@ -110,7 +119,7 @@ export default async function nestedPipeline(flow: FlowFacade) {
 
   const review = await complete(flow, {
     name: "codex-synthesis",
-    strategy: "goal",
+    strategy: goalStrategy,
     profile: orchestrator,
     input: {
       goal: "Summarize the confirmed findings and list any checks still needed.",

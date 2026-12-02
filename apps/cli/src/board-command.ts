@@ -1,22 +1,78 @@
 import { chmod, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import {
-  createBoard,
-  type Board,
-  type BoardIssue,
-  type BoardUpdateStatus,
-} from "@nones/agentflow-beads";
+import { pathToFileURL } from "node:url";
 import { option, parseIntegerOption, type ParsedArgs } from "./args";
 import { expandHome, type Env } from "./config";
 import { CliError, UsageError } from "./errors";
 import { readUtf8 } from "./text";
 
 /**
- * Typed CLI surface over the actual local Beads package.
+ * Typed CLI surface over a locally installed Beads package.
  *
- * The exported aliases keep the command testable with an injected in-memory
- * board while production uses the direct `@nones/agentflow-beads` implementation.
+ * The shapes below are structural on purpose: the CLI keeps no compile-time or
+ * static-import dependency on `@nones/agentflow-beads`. The package is resolved
+ * from the selected project's own installation only when a board subcommand
+ * runs, and tests can inject an in-memory implementation.
  */
+export type BoardStatus =
+  "open" | "in_progress" | "blocked" | "closed" | "deferred";
+
+/** Status values accepted by `board.status()`; closing has its own evidence path. */
+export type BoardUpdateStatus = Exclude<BoardStatus, "closed">;
+
+export interface BoardDependency {
+  readonly id: string;
+  readonly dependency_type?: string;
+  readonly type?: string;
+  readonly status?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface BoardIssue {
+  readonly id: string;
+  readonly title?: string;
+  readonly status?: BoardStatus | string;
+  readonly priority?: number;
+  readonly issue_type?: string;
+  readonly assignee?: string;
+  readonly description?: string;
+  readonly dependencies?: readonly (string | BoardDependency)[];
+  readonly blocked_by?: readonly (string | BoardDependency)[];
+  readonly blockedBy?: readonly (string | BoardDependency)[];
+  readonly blockers?: readonly (string | BoardDependency)[];
+  readonly [key: string]: unknown;
+}
+
+export interface BoardWorkspace {
+  readonly cwd: string;
+  readonly beadsDir: string;
+  readonly location: string;
+}
+
+export interface BoardCloseOptions {
+  readonly reason: string;
+  readonly evidence?: string;
+}
+
+export interface BoardUnblockOptions {
+  readonly reason: string;
+}
+
+export interface Board {
+  readonly cwd: string;
+  workspace(): Promise<BoardWorkspace>;
+  ready(): Promise<BoardIssue[]>;
+  show(id: string): Promise<BoardIssue>;
+  claim(id: string): Promise<BoardIssue>;
+  status(id: string, status: BoardUpdateStatus): Promise<BoardIssue>;
+  close(id: string, options: BoardCloseOptions): Promise<BoardIssue>;
+  unblock(
+    issueId: string,
+    dependencyId: string,
+    options: BoardUnblockOptions,
+  ): Promise<BoardIssue>;
+}
+
 export type BoardLike = Board;
 export type BoardIssueLike = BoardIssue;
 
@@ -24,7 +80,14 @@ export interface BoardModule {
   createBoard(options: { cwd: string }): Promise<Board> | Board;
 }
 
-export type BoardLoader = () => Promise<BoardModule>;
+export interface BoardLoaderOptions {
+  /** Project the board package and repository are resolved from. */
+  cwd: string;
+}
+
+export type BoardLoader = (options: BoardLoaderOptions) => Promise<BoardModule>;
+
+const BOARD_PACKAGE = "@nones/agentflow-beads";
 
 export interface BoardCommandOptions {
   args: ParsedArgs;
@@ -77,20 +140,22 @@ export async function runBoardCommand(
   const loader = options.loadBoard ?? loadBoardModule;
   let module: BoardModule;
   try {
-    module = await loader();
+    module = await loader({ cwd });
   } catch (error) {
+    if (error instanceof CliError) throw error;
     throw new CliError(
       `cannot load the local board module: ${message(error)}`,
       {
         code: "RUNTIME",
-        hint: "@nones/agentflow-beads provides createBoard; board commands are local-only",
+        hint: `bun add ${BOARD_PACKAGE} in ${cwd}; board commands are local-only`,
       },
     );
   }
   if (!module || typeof module.createBoard !== "function") {
-    throw new CliError("board module does not export createBoard", {
-      code: "RUNTIME",
-    });
+    throw new CliError(
+      `${BOARD_PACKAGE} does not export createBoard; install a matching package in ${cwd}`,
+      { code: "RUNTIME" },
+    );
   }
 
   const board = await module.createBoard({ cwd });
@@ -167,8 +232,53 @@ export async function runBoardCommand(
   }
 }
 
-export async function loadBoardModule(): Promise<BoardModule> {
-  return { createBoard };
+/**
+ * Resolve the board package from the selected project's own installation.
+ *
+ * This is the explicit opt-in boundary for `agentflow board ...`: the CLI never
+ * imports the package at load time, so help, init, profiles and ordinary
+ * commands keep working when a project does not use Beads.
+ */
+export async function loadBoardModule(
+  options: BoardLoaderOptions,
+): Promise<BoardModule> {
+  const resolved = resolveProjectModule(BOARD_PACKAGE, options.cwd);
+  let module: Record<string, unknown>;
+  try {
+    module = (await import(pathToFileURL(resolved).href)) as Record<
+      string,
+      unknown
+    >;
+  } catch (error) {
+    throw new CliError(
+      `cannot import ${BOARD_PACKAGE} from ${options.cwd}: ${message(error)}`,
+      {
+        code: "RUNTIME",
+        hint: `reinstall ${BOARD_PACKAGE} or run \`agentflow board\` from a project that depends on it`,
+      },
+    );
+  }
+  if (typeof module.createBoard !== "function") {
+    throw new CliError(`${BOARD_PACKAGE} does not export createBoard`, {
+      code: "RUNTIME",
+      hint: `install a matching ${BOARD_PACKAGE} version in ${options.cwd}`,
+    });
+  }
+  return module as unknown as BoardModule;
+}
+
+function resolveProjectModule(specifier: string, cwd: string): string {
+  try {
+    return Bun.resolveSync(specifier, resolve(cwd));
+  } catch (error) {
+    throw new CliError(
+      `${specifier} is not installed in ${resolve(cwd)}: ${message(error)}`,
+      {
+        code: "RUNTIME",
+        hint: `bun add ${specifier} in the project, then retry the command from that project`,
+      },
+    );
+  }
 }
 
 /** Absolute per-issue linkage file below the selected repository. */

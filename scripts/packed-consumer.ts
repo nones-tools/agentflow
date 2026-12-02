@@ -127,9 +127,35 @@ export async function installSmoke(
         );
       }
 
+      if (names.length === 1 && names[0] === "@nones/agentflow-core") {
+        await Bun.write(
+          `${directory}/embedded.ts`,
+          Bun.file(new URL("../examples/core.ts", import.meta.url)),
+        );
+        const output = await bun(
+          ["--no-env-file", "embedded.ts"],
+          directory,
+          env,
+          AbortSignal.timeout(30_000),
+        );
+        if (output.trim() !== "Hello from core") {
+          throw new Error(`Unexpected embedded core output: ${output}`);
+        }
+      }
+
       const cli = artifacts.get(cliPackage);
       if (names.includes(cliPackage) && cli) {
-        await smokeCli(directory, env, cli.manifest.version);
+        const dependencies = Object.keys(
+          cli.manifest.dependencies ?? {},
+        ).sort();
+        if (
+          !Bun.deepEquals(dependencies, ["@nones/agentflow-core", "commander"])
+        ) {
+          throw new Error(
+            `Packed CLI has unexpected dependencies: ${dependencies.join(", ")}`,
+          );
+        }
+        await smokeCli(directory, env, cli.manifest.version, names);
         await smokeGlobalCli(
           directory,
           env,
@@ -291,6 +317,7 @@ async function smokeCli(
   directory: string,
   env: Record<string, string | undefined>,
   version: string,
+  packages: readonly string[],
 ) {
   const bin = `${directory}/node_modules/.bin/agentflow`;
   const child = Bun.spawn([bin, "--version"], {
@@ -337,15 +364,27 @@ async function smokeCli(
     );
   }
 
+  if (
+    !packages.includes("@nones/agentflow-opencode") ||
+    !packages.includes("@nones/agentflow-strategy-workflow")
+  ) {
+    return;
+  }
+
+  const beads = packages.includes("@nones/agentflow-beads");
   await Bun.write(
     `${directory}/agentflow.ts`,
     `
 import { defineConfig } from "@nones/agentflow";
-import { createBeadsModule } from "@nones/agentflow/modules/beads";
+import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
+${beads ? 'import { createBeadsModule } from "@nones/agentflow-beads";' : ""}
 export default defineConfig({
   defaultProfile: "smoke",
   profiles: { smoke: { adapter: "opencode", endpoint: "http://127.0.0.1:9" } },
-  modules: [createBeadsModule({ cwd: import.meta.dir })],
+  providers: [createOpenCodeAdapter()],
+  strategies: [workflowStrategy],
+  ${beads ? "modules: [createBeadsModule({ cwd: import.meta.dir })]," : ""}
 });
 `,
   );

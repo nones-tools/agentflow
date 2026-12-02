@@ -449,3 +449,44 @@ test("models retains the configured default and surfaces active versus unavailab
     configuredModel: "runtime/preferred",
   });
 });
+
+test("workflow run explains an unregistered workflow strategy", async () => {
+  const module = {
+    parseWorkflowTemplateJson: () => {
+      throw new Error("unexpected parse");
+    },
+    previewWorkflowTemplate: () => {
+      throw new Error("unexpected preview");
+    },
+    expansionToRunPlan: () => {
+      throw new Error("unexpected expansion");
+    },
+  };
+  const preview = {
+    preview: {
+      source: "project",
+      revision: 1,
+      planDigest: "digest",
+      sealed: true,
+      expansion: { provenance: [] },
+    },
+    plan: { waves: [] },
+    planDigest: "digest",
+    warnings: [],
+  };
+  const result = await invoke({
+    argv: ["workflow", "run", "demo", "--approve", "digest"],
+    client: {
+      start: async () => {
+        throw new Error("strategy workflow is not registered");
+      },
+    },
+    deps: {
+      loadWorkflowTemplateModule: async () => module,
+      planWorkflowTemplate: () => preview,
+    },
+  });
+  expect(result.code).toBe(2);
+  expect(result.stderr).toContain("no workflow strategy registered");
+  expect(result.stderr).toContain("@nones/agentflow-strategy-workflow");
+});

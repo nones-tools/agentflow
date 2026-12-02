@@ -13,8 +13,13 @@ talks to.
 bun add @nones/agentflow-core
 ```
 
-For the daemon example below, also install the provider and strategy used by
-the profile:
+Core is a standalone SDK. It provides the engine, persistence, lifecycle,
+optional IPC, and the `ProviderAdapter`, `Strategy`, and `AgentFlowModule`
+contracts. It has no dependency on the AgentFlow CLI or extension packages.
+See the [core-only example](https://github.com/nones-tools/agentflow/blob/main/examples/core.ts)
+for an application that registers its own provider and strategy.
+
+For the daemon example below, install the chosen provider and strategy:
 
 ```sh
 bun add @nones/agentflow-opencode @nones/agentflow-strategy-agent
@@ -51,7 +56,7 @@ const client = createClient({ socketPath: server.socketPath });
 
 try {
   const run = await client.start({
-    strategy: "agent",
+    strategy: agentStrategy.id,
     input: {
       agent: {
         id: "reader",

@@ -70,6 +70,47 @@ describe("flow facade", () => {
     ]);
   });
 
+  test("start accepts an imported strategy and sends only its ID", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+    const strategy = {
+      id: "workflow",
+      singleAdapter: true,
+      compile: () => {
+        throw new Error("compile must not run in the CLI process");
+      },
+    };
+
+    await flow.start({ strategy, input: { waves: [] } });
+
+    expect(client.calls[0]).toEqual([
+      "start",
+      { strategy: "workflow", input: { waves: [] } },
+    ]);
+  });
+
+  test("start keeps the legacy string strategy ID", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+    await flow.start({ strategy: "agent", input: {} });
+    expect(client.calls[0]).toEqual([
+      "start",
+      { strategy: "agent", input: {} },
+    ]);
+  });
+
+  test("start rejects an object without a usable strategy ID", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+    await expect(
+      flow.start({ strategy: {} as never, input: {} }),
+    ).rejects.toBeInstanceOf(UsageError);
+    await expect(
+      flow.start({ strategy: "", input: {} }),
+    ).rejects.toBeInstanceOf(UsageError);
+    expect(client.calls).toEqual([]);
+  });
+
   test("waitWave polls until the named wave is terminal", async () => {
     const statuses = [
       { id: "r", status: "running", waves: [{ id: "w", status: "running" }] },

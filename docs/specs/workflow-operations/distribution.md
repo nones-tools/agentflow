@@ -56,4 +56,4 @@ into isolated targets, verify references, reinstall, upgrade a managed file
 and protect a locally edited file. Check and update from a fixture npm
 registry with two versions, test invalid manifest/integrity and an offline
 failure, and prove the old executable remains usable. Verify real public
-npm check read-only and preserve the independent workspace publish pipeline.
+npm check read-only. Workspaces share the coordinated publish pipeline.

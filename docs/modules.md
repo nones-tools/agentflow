@@ -3,8 +3,8 @@
 Modules add optional agent capability without changing ordinary AgentFlow runs.
 They are trusted programmatic definitions passed to `serve()`,
 `startServer({ modules })` or the `modules` field of a trusted TS/JS config.
-The CLI package exposes the bundled factory at
-`@nones/agentflow/modules/beads`. Start the daemon with the intended config.
+Install `@nones/agentflow-beads` for its module factory. Register the result
+with the intended config or embed it directly in core.
 There is no runtime download or provider-wide registration.
 
 ## Core interface

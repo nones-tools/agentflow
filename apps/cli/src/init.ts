@@ -14,10 +14,10 @@ import { ConfigError, UsageError } from "./errors";
 /**
  * Standalone project onboarding for `agentflow init`.
  *
- * The command writes a small, dependency-free starting point:
+ * The command writes a small starting point:
  *
- *   agentflow.ts|js|json   project config (profiles stay inherited by default)
- *   workflow.ts|js         one-wave starter workflow
+ *   agentflow.ts|js|json   project config (profiles, presets, opt-in extensions)
+ *   workflow.ts|js         one-wave starter workflow using an imported strategy
  *   .agentflow/AGENTS.md   standalone guide for agents working in the project
  *   AGENTS.md              one marked link to the guide, appended in place
  *
@@ -184,7 +184,7 @@ export function runInitCommand(options: InitOptions): InitResult {
   );
   const workflowCreated = createExclusive(
     workflowPath,
-    workflowContent(workflowName, configGenerated),
+    workflowContent(workflowName, configGenerated, config.format),
   );
   const guideCreated = createExclusive(
     guidePath,
@@ -192,6 +192,7 @@ export function runInitCommand(options: InitOptions): InitResult {
       configName: configNameFor(config.format),
       workflowName,
       format: config.format,
+      configGenerated,
     }),
   );
 
@@ -562,8 +563,32 @@ function instructionsBlock(): string {
   ].join("\n");
 }
 
-/** The data object is shared verbatim by the TS and JS templates. */
-const CONFIG_BODY = `  // Defaults applied to every admitted agent. Add profile, model or settings here.
+/**
+ * Packages the generated TypeScript/JavaScript project registers explicitly.
+ * `agentflow init` never installs them; the header and guide state the command.
+ */
+const STARTER_PACKAGES =
+  "@nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow";
+
+const STARTER_SCRIPT_PACKAGES =
+  "@nones/agentflow @nones/agentflow-strategy-workflow";
+
+/** The data object is shared by the TS and JS templates. */
+const CONFIG_DATA = `  // Register only the extensions this project uses. The daemon imports no
+  // provider or strategy on its own.
+  providers: [createOpenCodeAdapter()],
+  strategies: [workflowStrategy],
+  defaultProfile: "local",
+  // Profiles stay explicit so the starter runs without global data. Replace
+  // the endpoint and model with what the local OpenCode service exposes.
+  profiles: {
+    local: {
+      adapter: "opencode",
+      endpoint: "http://127.0.0.1:4096",
+      model: "your-model-id",
+    },
+  },
+  // Defaults applied to every admitted agent. Add profile, model or settings.
   agentDefaults: {},
   // Named presets selected by an agent with \`preset: "reviewer"\`.
   subagents: {
@@ -572,9 +597,7 @@ const CONFIG_BODY = `  // Defaults applied to every admitted agent. Add profile,
         contextFiles: ["./.agentflow/AGENTS.md"],
       },
     },
-  },
-  profiles: {},
-  // modules: [createBeadsModule({ cwd: import.meta.dir })],`;
+  },`;
 
 function configContent(format: InitConfigFormat): string {
   if (format === "json") {
@@ -583,35 +606,35 @@ function configContent(format: InitConfigFormat): string {
   const header = `/**
  * AgentFlow project configuration.
  *
- * \`profiles: {}\` inherits every profile declared in the global config; add a
- * profile here only to override or extend one.
+ * This starter registers only the extensions it uses. Install them in the
+ * project before starting the daemon:
+ *   bun add -D ${STARTER_PACKAGES}
+ *
+ * Pick a model and endpoint the OpenCode service exposes for the \`local\`
+ * profile. Add another provider or strategy here only when this project uses it.
  */
 `;
-  const beads = `// Optional Beads board access for a trusted server bootstrap. The module is
-// read-only by default; add \`write: true\` only when agents should change the
-// board.
-// import { createBeadsModule } from "@nones/agentflow/modules/beads";
-`;
-  if (format === "js") {
-    return `${header}${beads}
-export default {
-${CONFIG_BODY}
-};
-`;
-  }
-  return `${header}import type { CliConfig } from "@nones/agentflow";
+  // TS and JS share one runtime shape; TS is executable Bun TypeScript.
+  return `${header}import { defineConfig } from "@nones/agentflow";
+import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
-${beads}
-const config = {
-${CONFIG_BODY}
-} satisfies CliConfig;
-
-export default config;
+export default defineConfig({
+${CONFIG_DATA}
+});
 `;
 }
 
 function configObject(): Record<string, unknown> {
   return {
+    defaultProfile: "local",
+    profiles: {
+      local: {
+        adapter: "opencode",
+        endpoint: "http://127.0.0.1:4096",
+        model: "your-model-id",
+      },
+    },
     agentDefaults: {},
     subagents: {
       reviewer: {
@@ -620,24 +643,46 @@ function configObject(): Record<string, unknown> {
         },
       },
     },
-    profiles: {},
   };
 }
 
-function workflowContent(fileName: string, configGenerated: boolean): string {
+function workflowContent(
+  fileName: string,
+  configGenerated: boolean,
+  format: InitConfigFormat,
+): string {
   const preset = configGenerated ? '              preset: "reviewer",\n' : "";
-  const signature = fileName.endsWith(".ts")
-    ? 'import type { FlowFacade } from "@nones/agentflow";\n\nexport default async function starterWorkflow(flow: FlowFacade) {'
+  const typescript = fileName.endsWith(".ts");
+  const registration =
+    format === "json"
+      ? `The project config is data only. Register \`workflowStrategy\` in the
+ * trusted global TS/JS config before starting the daemon; install the opt-in
+ * packages named in .agentflow/AGENTS.md.`
+      : configGenerated
+        ? `The generated \`agentflow.${format}\` already registers
+ * \`workflowStrategy\`; install the opt-in packages it imports.`
+        : `Register this same \`workflowStrategy\` instance in the project's
+ * trusted TS/JS config before starting the daemon.`;
+  const imports = typescript
+    ? `import type { FlowFacade } from "@nones/agentflow";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";`
+    : `import { workflowStrategy } from "@nones/agentflow-strategy-workflow";`;
+  const signature = typescript
+    ? "export default async function starterWorkflow(flow: FlowFacade) {"
     : "export default async function starterWorkflow(flow) {";
   const header = `/**
  * Starter AgentFlow workflow: one wave with one agent.
  *
+ * ${registration}
+ *
  * Run with: agentflow run ${fileName}
  */
 `;
-  return `${header}${signature}
+  return `${header}${imports}
+
+${signature}
   const run = await flow.start({
-    strategy: "workflow",
+    strategy: workflowStrategy,
     input: {
       waves: [
         {
@@ -669,13 +714,14 @@ interface GuideOptions {
   configName: string;
   workflowName: string;
   format: InitConfigFormat;
+  configGenerated: boolean;
 }
 
 function guideContent(options: GuideOptions): string {
-  const { configName, workflowName, format } = options;
+  const { configName, workflowName, format, configGenerated } = options;
   const trust =
     format === "json"
-      ? `${configName} is JSON, so it needs no trust step.`
+      ? `${configName} is JSON and needs no trust step.`
       : `${configName} is executable: review it, then run \`agentflow config trust ./${configName}\`. Re-trust after any edit.`;
   const snippet =
     format === "json"
@@ -691,6 +737,69 @@ function guideContent(options: GuideOptions): string {
     settings: { contextFiles: ["./.agentflow/AGENTS.md"] },
   },
 },`;
+  const registration =
+    format === "json"
+      ? `## Install and register
+
+\`${configName}\` is data only: it carries the \`local\` profile, agent defaults
+and named presets. Executable extensions live in a trusted global TS/JS config
+and combine with this project file.
+
+Install the packages the starter workflow script imports in the project:
+
+\`\`\`sh
+bun add -D ${STARTER_SCRIPT_PACKAGES}
+\`\`\`
+
+Install the extension packages next to the global config and register the
+provider and strategy there:
+
+\`\`\`sh
+GLOBAL_CONFIG="\${AGENTFLOW_HOME:-$HOME/configs/nones/agentflow}/config"
+mkdir -p "$GLOBAL_CONFIG"
+cd "$GLOBAL_CONFIG"
+bun add @nones/agentflow-opencode @nones/agentflow-strategy-workflow
+\`\`\`
+
+\`\`\`ts
+// $AGENTFLOW_HOME/config/agentflow.ts (default ~/configs/nones/agentflow/config/)
+import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
+
+export default {
+  providers: [createOpenCodeAdapter()],
+  strategies: [workflowStrategy],
+};
+\`\`\`
+
+\`\`\`sh
+cd "$GLOBAL_CONFIG" && agentflow config trust ./agentflow.ts
+\`\`\`
+
+The daemon compiles the workflow only after that trusted registry registers
+\`workflowStrategy\`. The JSON project layer then supplies the \`local\` profile
+and the reviewer preset.`
+      : `## Install and register
+
+The generated \`${configName}\` imports and registers only the OpenCode provider
+and the workflow strategy. Install those opt-in packages in the project:
+
+\`\`\`sh
+bun add -D ${STARTER_PACKAGES}
+\`\`\`
+
+\`\`\`${format}
+providers: [createOpenCodeAdapter()],
+strategies: [workflowStrategy],
+\`\`\`
+
+The \`local\` profile uses a placeholder model. Replace it with a model the local
+OpenCode service exposes, and keep the endpoint reachable. Add another provider
+or strategy only when this project uses it; the CLI never loads one on its own.
+${configGenerated ? "" : "\nThe existing config was preserved, so add this registration yourself before starting the daemon.\n"}`;
+  const profileNote = configGenerated
+    ? "The generated config declares a `local` profile and selects it as `defaultProfile`, so the starter runs without global profile data. Edit the endpoint and model before the first run."
+    : "The project config is layered over the global config in `~/configs/nones/agentflow/config/` (or `$AGENTFLOW_HOME/config`). Project values win; add a profile here only to override or extend one.";
   return `# AgentFlow project guide
 
 This project is set up for AgentFlow, a local control plane for Bun workflow
@@ -708,6 +817,8 @@ Keep exactly one config format. The runtime recognizes \`agentflow.json\`,
 \`agentflow.ts\` and \`agentflow.js\` (and the legacy
 \`agentflow.config.json\`). Do not add a second canonical file.
 
+${registration}
+
 ## Start
 
 ${trust}
@@ -723,23 +834,24 @@ agentflow shutdown
 \`\`\`
 
 \`agentflow run\` loads the workflow in the CLI process and calls its default
-export with the flow facade. Save the run ID and use \`inspect\`, \`watch\`,
-\`logs\` or \`status\` to follow it. Use \`agentflow output <run-id> <artifact>\`
-for declared artifacts.
+export with the flow facade. The script imports \`workflowStrategy\` and passes
+the instance to \`flow.start({ strategy: workflowStrategy, input })\`; only the
+strategy ID and the serializable input cross the socket. Save the run ID and use
+\`inspect\`, \`watch\`, \`logs\` or \`status\` to follow it. Use
+\`agentflow output <run-id> <artifact>\` for declared artifacts.
 
 ## Configuration
 
-The project config is layered over the global config in
-\`~/configs/nones/agentflow/config/\` (or \`$AGENTFLOW_HOME/config\`). Project
-values win. \`profiles: {}\` deliberately keeps every profile declared globally;
-add a project profile only to override or extend one. Use one provider adapter
-per run.
+${profileNote} Use one provider adapter per run.
 
 \`agentDefaults\` applies \`profile\`, \`model\` and \`settings\` to every admitted
 agent. Each entry in \`subagents\` is a named preset; an agent opts in with
 \`preset: "<name>"\`. Explicit agent fields win over the preset, and the preset
-wins over \`agentDefaults\`. The starter workflow selects the \`reviewer\` preset
-when this project generated its config.
+wins over \`agentDefaults\`.${
+    configGenerated
+      ? " The starter workflow selects the `reviewer` preset."
+      : ""
+  }
 
 Keep the same fields in the chosen config format:
 
@@ -752,13 +864,17 @@ and files that exist.
 
 ## Optional Beads module
 
-Agents get no Beads access unless a trusted bootstrap passes the module. The
-initializer leaves this commented out so onboarding needs no Beads repository,
+Agents get no Beads access unless a trusted bootstrap passes the module. This
+starter does not import it, so onboarding needs no Beads repository,
 credentials or extra dependency:
 
 \`\`\`ts
-// import { createBeadsModule } from "@nones/agentflow/modules/beads";
-// modules: [createBeadsModule({ cwd: import.meta.dir })],
+import { createBeadsModule } from "@nones/agentflow-beads";
+
+export default {
+  profiles: {},
+  modules: [createBeadsModule({ cwd: import.meta.dir })],
+};
 \`\`\`
 
 Use the module only with a provider adapter that enforces its guards, such as

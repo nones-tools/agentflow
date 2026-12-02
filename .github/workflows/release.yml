@@ -3,70 +3,54 @@ name: release
 on:
   workflow_dispatch:
     inputs:
-      package:
-        description: Workspace package to verify and optionally release
+      npm:
+        description: npm action for all eight workspaces (stage needs maintainer approval)
         required: true
-        default: "@nones/agentflow"
+        default: none
         type: choice
         options:
-          - "@nones/agentflow"
-          - "@nones/agentflow-core"
-          - "@nones/agentflow-opencode"
-          - "@nones/agentflow-codex"
-          - "@nones/agentflow-beads"
-          - "@nones/agentflow-strategy-agent"
-          - "@nones/agentflow-strategy-workflow"
-          - "@nones/agentflow-strategy-goal"
-      publish:
-        description: Publish to npm using the Trusted Publisher, then create the GitHub release if npm succeeds
-        required: true
-        default: false
-        type: boolean
-      stage:
-        description: Stage the package on npm using the Trusted Publisher for maintainer approval
-        required: true
-        default: false
-        type: boolean
+          - none
+          - stage
+          - publish
       github_release:
-        description: Create or update only the GitHub release (no npm publication)
+        description: Create or update the single GitHub suite release with all eight archives
         required: true
         default: false
         type: boolean
+      version:
+        description: Expected lockstep version shared by every workspace
+        required: true
+        default: "0.6.0"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.package }}
+  group: release
   cancel-in-progress: false
-
-env:
-  RELEASE_PACKAGE: ${{ inputs.package }}
 
 jobs:
   prepare:
-    name: verify and pack the selected workspace
+    name: verify and pack the lockstep set
     runs-on: ubuntu-latest
     outputs:
       sha256: ${{ steps.pack.outputs.sha256 }}
+      version: ${{ steps.pack.outputs.version }}
+      tag: ${{ steps.pack.outputs.tag }}
     steps:
       - name: Validate requested release
-        if: inputs.publish || inputs.stage || inputs.github_release
+        if: inputs.npm != 'none' || inputs.github_release
         env:
-          PUBLISH: ${{ inputs.publish }}
-          STAGE: ${{ inputs.stage }}
+          NPM_ACTION: ${{ inputs.npm }}
           TRUSTED_PUBLISHER_ENABLED: ${{ vars.NPM_TRUSTED_PUBLISHER_ENABLED }}
         run: |
           if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main ]]; then
             echo 'Release requires nones-tools/agentflow main.' >&2
             exit 1
           fi
-          if [[ "$PUBLISH" == "true" && "$STAGE" == "true" ]]; then
-            echo 'Choose either direct npm publication or staging.' >&2
-            exit 1
-          fi
-          if [[ ( "$PUBLISH" == "true" || "$STAGE" == "true" ) && "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
-            echo 'npm publication or staging requires NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
+          if [[ "$NPM_ACTION" != "none" && "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
+            echo 'npm staging or publication requires NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,12 +64,18 @@ jobs:
       - run: bun run verify
       - name: Pack and smoke-test the exact candidate
         id: pack
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           out="$RUNNER_TEMP/agentflow-release"
-          bun scripts/release.ts prepare --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out"
-          hash="$(bun -e 'console.log((await Bun.file(process.argv[1]).json()).sha256)' "$out/release.json")"
-          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+          bun scripts/release.ts prepare --commit "$GITHUB_SHA" --version "$RELEASE_VERSION" --out "$out"
+          bun -e '
+            const release = await Bun.file(process.argv[1]).json();
+            console.log(`sha256=${release.sha256}`);
+            console.log(`version=${release.version}`);
+            console.log(`tag=${release.tag}`);
+          ' "$out/release.json" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agentflow-release-${{ github.run_id }}
@@ -94,9 +84,9 @@ jobs:
           overwrite: true
 
   npm:
-    name: publish or stage one package on npm (OIDC)
+    name: publish or stage all eight workspaces on npm (OIDC)
     needs: prepare
-    if: (inputs.publish || inputs.stage) && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
+    if: inputs.npm != 'none' && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -118,41 +108,26 @@ jobs:
         with:
           name: agentflow-release-${{ github.run_id }}
           path: ${{ runner.temp }}/agentflow-release
-      - name: Validate the artifact and submit it to npm
+      - name: Verify the batch, then publish or stage dependency-first
         shell: bash
         env:
-          STAGE: ${{ inputs.stage }}
+          NPM_ACTION: ${{ inputs.npm }}
           RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
+          set -o pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$RELEASE_SHA256"
           out="$RUNNER_TEMP/agentflow-release"
-          verify_args=(--package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256")
-          npm_args=("$out/package.tgz" --registry=https://registry.npmjs.org/ --access public --provenance --ignore-scripts)
-          if [[ "$STAGE" == "true" ]]; then
-            tag="$(bun scripts/release.ts verify-artifact "${verify_args[@]}")"
-            npm stage publish "${npm_args[@]}" --tag "$tag" --json > "$RUNNER_TEMP/agentflow-npm-stage.json"
-            bun -e '
-              const results = await Bun.file(process.argv[1]).json();
-              const id = results[process.env.RELEASE_PACKAGE]?.stageId;
-              if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id ?? "")) throw new Error("npm did not return a staging ID");
-              console.log(`Maintainer approval: \`npm stage approve ${id}\``);
-            ' "$RUNNER_TEMP/agentflow-npm-stage.json" >> "$GITHUB_STEP_SUMMARY"
-          else
-            tag="$(bun scripts/release.ts verify-artifact "${verify_args[@]}" --check-registry true)"
-            npm publish "${npm_args[@]}" --tag "$tag"
-          fi
+          bun scripts/release.ts npm-release --mode "$NPM_ACTION" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256" | tee -a "$GITHUB_STEP_SUMMARY"
 
   github-release:
-    name: attach the verified package to a GitHub release
+    name: attach all eight archives to the suite release
     needs: [prepare, npm]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
-      (
-        (inputs.publish && needs.npm.result == 'success') ||
-        (inputs.github_release && !inputs.publish && (!inputs.stage || needs.npm.result == 'success'))
-      ) &&
+      inputs.github_release &&
+      (inputs.npm == 'none' || needs.npm.result == 'success') &&
       github.repository == 'nones-tools/agentflow' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -171,7 +146,7 @@ jobs:
         with:
           name: agentflow-release-${{ github.run_id }}
           path: ${{ runner.temp }}/agentflow-release
-      - name: Create or update the GitHub release
+      - name: Create or update the suite release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
@@ -179,4 +154,4 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$RELEASE_SHA256"
           out="$RUNNER_TEMP/agentflow-release"
-          bun scripts/release.ts github-release --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256"
+          bun scripts/release.ts github-release --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256"

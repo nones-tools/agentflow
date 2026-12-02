@@ -1,15 +1,22 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   discoverWorkflowTemplates,
+  loadWorkflowTemplateModule,
   planWorkflowTemplate,
+  type WorkflowTemplateModule,
   type WorkflowTemplateSource,
 } from "../src/workflow-templates";
 import { CliError } from "../src/errors";
 
 const tempDirs: string[] = [];
+let workflowModule: WorkflowTemplateModule;
+
+beforeAll(async () => {
+  workflowModule = await loadWorkflowTemplateModule({ cwd: process.cwd() });
+});
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
@@ -83,7 +90,7 @@ function fixture(): {
 describe("discoverWorkflowTemplates", () => {
   test("lists project and global templates deterministically", () => {
     const { sources } = fixture();
-    const found = discoverWorkflowTemplates(sources);
+    const found = discoverWorkflowTemplates(sources, workflowModule);
     expect(
       found.map((entry) => [entry.name, entry.source, entry.revision]),
     ).toEqual([
@@ -99,14 +106,16 @@ describe("discoverWorkflowTemplates", () => {
   test("reports invalid files as data instead of throwing", () => {
     const { sources, global } = fixture();
     writeFileSync(join(global, "broken.json"), "{ not json");
-    const found = discoverWorkflowTemplates(sources);
+    const found = discoverWorkflowTemplates(sources, workflowModule);
     const broken = found.find((entry) => entry.file === "broken.json");
     expect(broken?.invalid).toMatch(/valid JSON/);
   });
 
   test("treats a missing directory as empty", () => {
     const dir = join(tempDir(), "absent");
-    expect(discoverWorkflowTemplates([{ dir, tier: "project" }])).toEqual([]);
+    expect(
+      discoverWorkflowTemplates([{ dir, tier: "project" }], workflowModule),
+    ).toEqual([]);
   });
 });
 
@@ -117,6 +126,7 @@ describe("planWorkflowTemplate", () => {
       sources,
       name: "review",
       input: { target: "src" },
+      module: workflowModule,
     });
 
     expect(result.preview.source).toBe("project");
@@ -137,11 +147,13 @@ describe("planWorkflowTemplate", () => {
       sources,
       name: "lint",
       input: { target: "a" },
+      module: workflowModule,
     });
     const second = planWorkflowTemplate({
       sources,
       name: "lint",
       input: { target: "a" },
+      module: workflowModule,
     });
     expect(second.planDigest).toBe(first.planDigest);
     expect(first.preview.parameters).toEqual({ target: "a" });
@@ -152,7 +164,11 @@ describe("planWorkflowTemplate", () => {
     const { sources } = fixture();
 
     try {
-      planWorkflowTemplate({ sources, name: "absent" });
+      planWorkflowTemplate({
+        sources,
+        name: "absent",
+        module: workflowModule,
+      });
       throw new Error("expected failure");
     } catch (error) {
       expect(error).toBeInstanceOf(CliError);
@@ -160,7 +176,12 @@ describe("planWorkflowTemplate", () => {
     }
 
     try {
-      planWorkflowTemplate({ sources, name: "review", input: {} });
+      planWorkflowTemplate({
+        sources,
+        name: "review",
+        input: {},
+        module: workflowModule,
+      });
       throw new Error("expected failure");
     } catch (error) {
       expect((error as CliError).code).toBe("USAGE");
@@ -183,7 +204,23 @@ describe("planWorkflowTemplate", () => {
       }),
     );
     const sources: WorkflowTemplateSource[] = [{ dir, tier: "project" }];
-    const found = discoverWorkflowTemplates(sources);
+    const found = discoverWorkflowTemplates(sources, workflowModule);
     expect(found[0]!.invalid).toBeDefined();
+  });
+});
+
+describe("workflow template module boundary", () => {
+  test("absent optional package fails only at the explicit loader boundary", async () => {
+    const cwd = tempDir();
+    try {
+      await loadWorkflowTemplateModule({ cwd });
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(CliError);
+      const cli = error as CliError;
+      expect(cli.code).toBe("RUNTIME");
+      expect(cli.message).toContain("@nones/agentflow-strategy-workflow");
+      expect(cli.hint).toContain("bun add @nones/agentflow-strategy-workflow");
+    }
   });
 });

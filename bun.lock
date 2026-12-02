@@ -10,59 +10,59 @@
     },
     "apps/cli": {
       "name": "@nones/agentflow",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "bin": {
         "agentflow": "./src/main.ts",
       },
       "dependencies": {
-        "@nones/agentflow-beads": "workspace:^",
-        "@nones/agentflow-codex": "workspace:^",
-        "@nones/agentflow-core": "workspace:^",
-        "@nones/agentflow-opencode": "workspace:^",
-        "@nones/agentflow-strategy-agent": "workspace:^",
-        "@nones/agentflow-strategy-goal": "workspace:^",
-        "@nones/agentflow-strategy-workflow": "workspace:^",
+        "@nones/agentflow-core": "workspace:*",
         "commander": "15.1.0",
       },
     },
     "apps/core": {
       "name": "@nones/agentflow-core",
-      "version": "0.5.0",
+      "version": "0.6.0",
     },
     "modules/beads": {
       "name": "@nones/agentflow-beads",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "dependencies": {
-        "@nones/agentflow-core": "workspace:^",
+        "@nones/agentflow-core": "workspace:*",
       },
     },
     "providers/codex": {
       "name": "@nones/agentflow-codex",
-      "version": "0.5.0",
+      "version": "0.6.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:*",
+      },
     },
     "providers/opencode": {
       "name": "@nones/agentflow-opencode",
-      "version": "0.5.0",
+      "version": "0.6.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:*",
+      },
     },
     "strategy/agent": {
       "name": "@nones/agentflow-strategy-agent",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "dependencies": {
-        "@nones/agentflow-core": "workspace:^",
+        "@nones/agentflow-core": "workspace:*",
       },
     },
     "strategy/goal": {
       "name": "@nones/agentflow-strategy-goal",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "dependencies": {
-        "@nones/agentflow-core": "workspace:^",
+        "@nones/agentflow-core": "workspace:*",
       },
     },
     "strategy/workflow": {
       "name": "@nones/agentflow-strategy-workflow",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "dependencies": {
-        "@nones/agentflow-core": "workspace:^",
+        "@nones/agentflow-core": "workspace:*",
       },
     },
   },

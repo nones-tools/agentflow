@@ -76,6 +76,7 @@ export type {
   PlanStepStatus,
   Profile,
   ProviderAdapter,
+  ProviderEvent,
   ProviderModel,
   QuotaGroupSnapshot,
   QuotaOptions,

@@ -6,6 +6,9 @@ AgentFlow's local control plane CLI. Run a trusted Bun TypeScript or JavaScript
 file against a local daemon, inspect runs, stream events, work with declared
 artifacts, and operate a local Beads board.
 
+Install only the providers, strategies and modules the project needs. For a
+custom CLI or application, use `@nones/agentflow-core` directly.
+
 AgentFlow is local-only: the CLI talks to the core daemon over a Unix socket,
 and the daemon talks to a loopback OpenCode endpoint.
 
@@ -28,108 +31,48 @@ point directly; no separate build step is needed.
 
 ## Quick start
 
-Initialize the project and its agent instructions with `agentflow init`.
-Run `agentflow init --help` to choose a configuration format or preview files.
-See the [agent guide](https://github.com/nones-tools/agentflow/blob/main/docs/agents.md) for the next steps.
-
-You can also write `agentflow.json` in your project manually:
-
-```json
-{
-  "defaultProfile": "local",
-  "profiles": {
-    "local": {
-      "adapter": "opencode",
-      "endpoint": "http://127.0.0.1:4096",
-      "model": "provider/model",
-      "quotaGroup": "local",
-      "maxConcurrent": 2,
-      "initialConcurrent": 1,
-      "startsPerSecond": 1
-    }
-  }
-}
-```
-
-Use the loopback address and model exposed by your local OpenCode service. If
-that service requires authentication, add an `auth` reference (see
-[Authentication](#authentication)).
-
-Start the daemon in one terminal:
+Install the pieces this project uses.
 
 ```sh
-agentflow serve --config agentflow.config.json
+bun add -D @nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow
+agentflow init --format ts
 ```
 
-Create `review.ts` in another terminal:
+Register the provider and strategy in the project's `agentflow.ts`.
 
 ```ts
-import type { FlowFacade } from "@nones/agentflow";
+import { defineConfig } from "@nones/agentflow";
+import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
 
-export default async function (flow: FlowFacade) {
-  const run = await flow.start({
-    strategy: "workflow",
-    input: {
-      waves: [
-        {
-          id: "review",
-          agents: [
-            {
-              id: "reader",
-              prompt: "Read README.md and list the public commands.",
-              cwd: process.cwd(),
-            },
-          ],
-        },
-      ],
+export default defineConfig({
+  providers: [createOpenCodeAdapter()],
+  strategies: [workflowStrategy],
+  defaultProfile: "local",
+  profiles: {
+    local: {
+      adapter: "opencode",
+      endpoint: "http://127.0.0.1:4096",
+      model: "opencode-go/deepseek-v4.1-flash",
     },
-  });
-
-  const runId = run.id ?? run.runId;
-  if (!runId) throw new Error("Missing run ID");
-  await flow.waitWave(runId, "review");
-  await flow.seal(runId);
-  return flow.status(runId);
-}
+  },
+});
 ```
 
-Run it:
+Use a model your local service exposes. When the service requires credentials,
+configure the adapter with an explicit credential resolver and use a reference
+in the profile. Review the config and trust it before starting the daemon.
 
 ```sh
-agentflow run ./review.ts --config agentflow.config.json
+agentflow config trust ./agentflow.ts
+agentflow models --all
+agentflow serve
 ```
 
-JavaScript scripts work the same way. The file must have a `.ts`, `.js`,
-`.mjs`, `.cjs`, `.mts` or `.cts` extension and default-export a function that
-receives the flow facade:
-
-```js
-// review.js
-export default async function (flow) {
-  const run = await flow.start({
-    strategy: "agent",
-    input: {
-      agent: {
-        id: "reader",
-        prompt: "Summarize README.md without editing files.",
-        cwd: process.cwd(),
-      },
-    },
-  });
-
-  await flow.waitWave(run.id);
-  await flow.seal(run.id);
-  return flow.status(run.id);
-}
-```
-
-```sh
-agentflow run ./review.js --config agentflow.config.json
-```
-
-Scripts are imported only in the CLI process, never by the daemon. A
-non-`undefined` return value is printed as JSON. Closing the CLI does not cancel
-work already admitted by the daemon.
+In a second terminal run `agentflow run workflow.ts`. The starter imports the
+strategy it needs and passes it to `flow.start({ strategy: workflowStrategy, input })`.
+The daemon executes the registered instance and receives only its ID and the
+serializable input over the socket.
 
 ## Commands
 
@@ -138,7 +81,7 @@ stderr. `--help` works without loading config or connecting to a daemon.
 
 | Command                                   | Purpose                                                                 |
 | ----------------------------------------- | ----------------------------------------------------------------------- |
-| `agentflow serve`                         | Start the local core daemon with OpenCode and the built-in strategies.  |
+| `agentflow serve`                         | Start core with the explicitly registered providers and strategies.     |
 | `agentflow run <file.ts\|file.js>`        | Load a trusted script and call its default export with the flow facade. |
 | `agentflow runs`                          | List known runs.                                                        |
 | `agentflow status <run-id>`               | Print one run snapshot.                                                 |
@@ -192,11 +135,17 @@ A `waitWave` timeout throws with code `TIMEOUT` and exits with code `4`.
 
 ## Authentication
 
-OpenCode authentication is supplied only as a reference in local profile
-settings. The CLI resolves explicit `env:NAME`, `$NAME` or bare environment
-variable references from its own environment and passes the value to the
-provider. It never reads OpenCode auth stores, token files or environment
-variables on the provider's behalf, and never prints the resolved value.
+Store authentication references in local profile settings and give your
+adapter a `resolveCredential` callback when creating it. For example,
+
+```ts
+const provider = createOpenCodeAdapter({
+  resolveCredential: (ref) =>
+    ref === "env:OPENCODE_AUTHORIZATION"
+      ? Bun.env.OPENCODE_AUTHORIZATION
+      : undefined,
+});
+```
 
 Bearer token reference:
 
@@ -218,7 +167,7 @@ A complete `Authorization` header value from a named environment variable:
 }
 ```
 
-Keep credentials out of `agentflow.config.json`, scripts and logs. `providers`
+Keep credentials out of configs, scripts and logs. `providers`
 prints endpoints, models and quota settings but not `settings` or credential
 references.
 
@@ -230,7 +179,7 @@ The `./server` subpath starts the same daemon without the CLI command:
 import { startServer } from "@nones/agentflow/server";
 
 const handle = await startServer({
-  configPath: "./agentflow.config.json",
+  configPath: "./agentflow.ts",
 });
 
 console.error(`listening on ${handle.socketPath}`);
@@ -244,7 +193,7 @@ import { createBeadsModule } from "@nones/agentflow-beads";
 import { startServer } from "@nones/agentflow/server";
 
 const handle = await startServer({
-  configPath: "./agentflow.config.json",
+  configPath: "./agentflow.ts",
   modules: [
     createBeadsModule({
       cwd: "/path/to/beads-repository",
@@ -259,8 +208,8 @@ types and artifact helpers for embedding the CLI behavior in your own tooling.
 
 ## Board command
 
-`agentflow board` is separate from the daemon and config loader. It operates one
-existing local Beads repository and never initializes Beads implicitly:
+`agentflow board` uses `@nones/agentflow-beads` installed in the target project.
+It operates an existing local board without registering a daemon module.
 
 ```sh
 agentflow board ready --cwd ~/projects/my-repo

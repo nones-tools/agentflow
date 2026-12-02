@@ -100,6 +100,7 @@ import {
 } from "./update";
 import {
   discoverWorkflowTemplates,
+  loadWorkflowTemplateModule,
   planWorkflowTemplate,
   type DiscoveredWorkflowTemplate,
 } from "./workflow-templates";
@@ -134,6 +135,8 @@ export interface CliDeps {
   /** Workflow template helpers; absent modules report that they are unavailable. */
   discoverWorkflowTemplates?: typeof discoverWorkflowTemplates;
   planWorkflowTemplate?: typeof planWorkflowTemplate;
+  /** Explicit project-scoped loader for the optional workflow strategy package. */
+  loadWorkflowTemplateModule?: typeof loadWorkflowTemplateModule;
 }
 
 interface CommandContext {
@@ -1536,9 +1539,12 @@ async function runWorkflowCommand(
 
   if (subcommand === "list") {
     assertPositionalCount(parsed.positionals, 1, "workflow list");
+    const loadModule =
+      deps.loadWorkflowTemplateModule ?? loadWorkflowTemplateModule;
+    const module = await loadModule({ cwd });
     const discover =
       deps.discoverWorkflowTemplates ?? discoverWorkflowTemplates;
-    const templates = discover(sources);
+    const templates = discover(sources, module);
     writeJson(
       stdout,
       {
@@ -1562,6 +1568,9 @@ async function runWorkflowCommand(
       );
     }
     assertPositionalCount(parsed.positionals, 2, `workflow ${subcommand}`);
+    const loadModule =
+      deps.loadWorkflowTemplateModule ?? loadWorkflowTemplateModule;
+    const module = await loadModule({ cwd });
     const plan = deps.planWorkflowTemplate ?? planWorkflowTemplate;
     const input = await readWorkflowInput({
       value: option(parsed, "input"),
@@ -1569,7 +1578,7 @@ async function runWorkflowCommand(
       readFile: (path: string) => readFileOrThrow(path, "workflow input"),
       readStdin,
     });
-    const preview = plan({ sources, name, input });
+    const preview = plan({ sources, name, input, module });
     const approve = option(parsed, "approve");
     if (subcommand === "plan") {
       if (approve !== undefined) {
@@ -1587,13 +1596,18 @@ async function runWorkflowCommand(
     return await context.withClient(async ({ client, defaultProfile }) => {
       // The `workflow` strategy takes an already validated RunPlan as its
       // input, so `run` admits exactly the plan the preview returned.
-      const started = await client.start({
-        strategy: "workflow",
-        input: preview.plan,
-        name,
-        projectDir: cwd,
-        ...(defaultProfile !== undefined ? { profile: defaultProfile } : {}),
-      });
+      let started: unknown;
+      try {
+        started = await client.start({
+          strategy: "workflow",
+          input: preview.plan,
+          name,
+          projectDir: cwd,
+          ...(defaultProfile !== undefined ? { profile: defaultProfile } : {}),
+        });
+      } catch (error) {
+        throw workflowStrategyError(error);
+      }
       writeJson(
         stdout,
         {
@@ -1613,6 +1627,20 @@ async function runWorkflowCommand(
       ? "workflow needs a subcommand: list, plan or run"
       : `unknown workflow subcommand "${subcommand}"`,
     "use `agentflow workflow list`, `plan <name>` or `run <name>`",
+  );
+}
+
+/**
+ * A daemon started without the optional workflow strategy reports a plain
+ * registration error. Add the explicit setup step so `workflow run` is
+ * actionable without making the CLI import strategy packages itself.
+ */
+function workflowStrategyError(error: unknown): unknown {
+  const text = message(error);
+  if (!text.includes("strategy workflow is not registered")) return error;
+  return new ConfigError(
+    "the daemon has no workflow strategy registered",
+    "install @nones/agentflow-strategy-workflow and register strategies: [workflowStrategy] in the trusted TS/JS config, then restart the daemon",
   );
 }
 

@@ -6,17 +6,25 @@ From a project directory, set up and start the server with the intended
 profile configuration.
 
 ```sh
+bun add -D @nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow
 agentflow init --format ts
 agentflow config trust ./agentflow.ts
 agentflow serve
 ```
 
-A server bootstrap script can import `serve` from `@nones/agentflow-core`, pass the configured profile and adapter, register the needed strategies, and keep the returned server alive while awaited. Use the CLI for the standard OpenCode profile and standard strategy registry.
+A server bootstrap can import `createEngine` or `serve` directly from
+`@nones/agentflow-core`. Register your own providers and strategies or install
+only the packages you need. The CLI has the same explicit registration model.
+Import the provider factory and strategy in `agentflow.ts`, place them in
+`providers` and `strategies`, and pass the imported strategy object to
+`flow.start({ strategy, input })` in the workflow script.
 
-Optional modules are programmatic and off by default. Pass `modules` to `startServer`/`serve` only for an assignment that explicitly needs them. The bundled Beads module is read-only unless `write: true` is deliberate; its instructions and native guards apply only to agents in that server's sessions.
+Optional modules are separately installed. Pass `modules` in trusted config
+or to `startServer`/`serve` only for an assignment that needs them. The Beads
+module is read-only by default and its guards apply to that server's agents.
 
 ```ts
-import { createBeadsModule } from "@nones/agentflow/modules/beads";
+import { createBeadsModule } from "@nones/agentflow-beads";
 import { startServer } from "@nones/agentflow/server";
 
 await startServer({

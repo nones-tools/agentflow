@@ -7,6 +7,11 @@ description: Author and operate local AgentFlow scripts in Bun JavaScript or Typ
 
 Use the `agentflow` command from `@nones/agentflow` and its local server. Run `agentflow --help` and consult [the authoring guide](references/authoring.md) before generating scripts. Bun loads TypeScript or JavaScript directly. The local server receives commands and persists their results.
 
+Install and register only the providers, strategies and modules the workflow
+uses. Set `providers` and `strategies` in trusted TS/JS config. In the script,
+import the strategy and pass the object to `flow.start({ strategy, input })`.
+For a custom CLI or host application, use `@nones/agentflow-core` directly.
+
 For a new project, use `agentflow init --dry-run` to preview files and
 `agentflow init` to scaffold the project. Read `.agentflow/AGENTS.md` and the
 project config before writing a workflow. Preserve existing project instructions
@@ -38,7 +43,8 @@ only the task and the evidence it needs. Keep gateway profiles, credential
 references and model IDs in the user's configuration.
 
 Use `goalAgent(input)` from `@nones/agentflow-strategy-goal` for a goal within
-a wave. If the project config provides `subagents`, use the appropriate
+a wave and register `goalStrategy` alongside `workflowStrategy`. If the
+project config provides `subagents`, use the appropriate
 `preset` on the agent spec. `agentDefaults` applies to all agents and script
 fields override inherited settings. Read results from the typed `run.agents`
 snapshots; a result may be absent until the agent has run.

@@ -25,12 +25,6 @@ export {
 } from "./compose";
 export { connectClient, closeClient } from "./client";
 export { createFlow, type FlowOptions } from "./flow";
-export {
-  goalAgent,
-  type GoalInput,
-  type GoalReply,
-  type GoalStatus,
-} from "@nones/agentflow-strategy-goal";
 export { runDoctor, type DoctorCheck, type DoctorResult } from "./doctor";
 export {
   runBoardCommand,
@@ -64,7 +58,10 @@ export type {
   RunRequest,
   RunSnapshot,
   RunStatus,
+  ScriptRunRequest,
   SendOptions,
+  Strategy,
+  StrategyRef,
   WaveSnapshot,
   WaveSpec,
   WaveStatus,

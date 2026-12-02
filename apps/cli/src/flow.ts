@@ -14,7 +14,9 @@ import type {
   RunRequest,
   RunSnapshot,
   RunStatus,
+  ScriptRunRequest,
   SendOptions,
+  StrategyRef,
   WaveSnapshot,
   WaveSpec,
   WaveStatus,
@@ -135,11 +137,14 @@ export function createFlow(
   const defaultPollMs = Math.max(1, options.pollMs ?? 100);
 
   const flow: FlowFacade = {
-    async start(request: RunRequest): Promise<RunSnapshot> {
+    async start(request: ScriptRunRequest): Promise<RunSnapshot> {
       if (!request || typeof request !== "object") {
         throw new UsageError("start requires a run request object");
       }
-      const resolved: RunRequest = { ...request };
+      const resolved: RunRequest = {
+        ...request,
+        strategy: strategyId(request.strategy),
+      };
       const input = request.input;
       const scriptProfile =
         input !== null &&
@@ -409,6 +414,29 @@ async function operator(
 }
 
 const silentWriter: Writer = { write: () => undefined };
+
+/**
+ * Reduce a script strategy reference to the ID the daemon understands.
+ *
+ * A trusted script passes the imported strategy instance; the daemon executes
+ * that registered instance. Only `id` is read here: `compile`/`decide` are
+ * never called, and no method or other property is copied into the request.
+ * A plain string remains accepted as the legacy wire form.
+ */
+function strategyId(value: StrategyRef): string {
+  if (typeof value === "string") {
+    if (value.length > 0) return value;
+    throw new UsageError("start requires a non-empty strategy ID");
+  }
+  if (value !== null && typeof value === "object") {
+    const id = (value as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) return id;
+  }
+  throw new UsageError(
+    "start requires a strategy instance or a non-empty strategy ID",
+    'import the strategy and pass the instance, for example `strategy: workflowStrategy` from "@nones/agentflow-strategy-workflow"',
+  );
+}
 
 export function normalizeWaves(input: unknown): WaveSpec[] {
   if (Array.isArray(input)) return input;

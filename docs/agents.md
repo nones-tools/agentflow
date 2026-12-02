@@ -6,6 +6,7 @@ and a link from the project's `AGENTS.md`. Existing instructions and
 configuration are preserved. Use `--dry-run` to see the file plan.
 
 ```sh
+bun add -D @nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow
 agentflow init --dry-run
 agentflow init --format ts
 agentflow config trust ./agentflow.ts
@@ -21,8 +22,11 @@ You can also choose `--format js` or `--format json`. Use `config trust`
 for executable `.ts` and `.js` configurations. Trust follows the file hash,
 so re-run the command after reviewing a change. JSON requires no code trust.
 Start the daemon in the project directory so its defaults and modules come
-from that project. Use a configured local provider profile or define one in
-the project before running the starter workflow.
+from that project. Register the imported adapter in `providers` and the
+imported strategy in `strategies`, then select a model from the local provider.
+Pass the imported strategy object to `flow.start({ strategy, input })`.
+JSON can contain profile and agent data. Use a trusted global TS or JS config
+to register executable extensions when the project config is JSON.
 
 ## Configure subagents
 
@@ -55,12 +59,12 @@ the file declaring them. Paths set by the script resolve against the agent's
 working directory. Use existing directories and context files intended for
 the selected provider.
 
-To configure the bundled Beads module, add this import to a trusted TS or JS
+To configure the optional Beads module, install `@nones/agentflow-beads` and add it to a trusted TS or JS
 config and include the module in its default export. `profiles: {}` keeps
 the profiles declared globally.
 
 ```ts
-import { createBeadsModule } from "@nones/agentflow/modules/beads";
+import { createBeadsModule } from "@nones/agentflow-beads";
 
 export default {
   profiles: {},
@@ -80,7 +84,7 @@ that needs to change the board, configure `write: true` deliberately.
 2. Put independent assignments in the same wave. Give each agent a precise
    goal, working directory, allowed files and expected evidence. Use
    `goalAgent(input)` from `@nones/agentflow-strategy-goal` to embed a bounded
-   goal in a workflow wave.
+   goal in a workflow wave. Register `goalStrategy` alongside `workflowStrategy`.
 3. Use `agentflow run <script>` from the intended project. Save each run ID
    and follow it with `agentflow inspect <id>` or `agentflow watch <id>`.
    Inspect the run and its diagnostic logs when an agent blocks or fails.

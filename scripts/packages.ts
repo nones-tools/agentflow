@@ -47,6 +47,45 @@ export function digest(data: Uint8Array) {
   return new Bun.CryptoHasher("sha256").update(data).digest("hex");
 }
 
+/**
+ * The range a packed workspace dependency must advertise for a given specifier.
+ * Internal dependencies are exact (`workspace:*`); caret and tilde specifiers
+ * remain supported because Bun resolves each of them from the same checkout.
+ */
+export function publishedRange(specifier: string, version: string) {
+  const prefix = "workspace:";
+  if (!specifier.startsWith(prefix)) return specifier;
+  const range = specifier.slice(prefix.length);
+  if (range === "" || range === "*") return version;
+  if (range === "^" || range === "~") return `${range}${version}`;
+  return range;
+}
+
+/** The one version shared by every released workspace. */
+export async function lockstepVersion() {
+  const versions = new Map(
+    await Promise.all(
+      packageNames.map(
+        async (name) =>
+          [name, (await readWorkspace(name)).manifest.version] as const,
+      ),
+    ),
+  );
+  const distinct = new Set(versions.values());
+  if (distinct.size !== 1) {
+    const detail = [...versions]
+      .map(([name, version]) => `${name}@${version}`)
+      .join(", ");
+    throw new Error(`Lockstep release requires one version: ${detail}`);
+  }
+  return versions.get(packageNames[0] as string) as string;
+}
+
+/** Every released workspace in dependency-first order. */
+export async function releaseOrder() {
+  return [...(await dependencyClosure(packageNames)).keys()];
+}
+
 export async function readWorkspace(name: string): Promise<Workspace> {
   const path = workspaces.get(name);
   if (!path) throw new Error(`Unknown package: ${name}`);
@@ -238,8 +277,12 @@ export async function readArchive(
   for (const [name, range] of Object.entries(manifest.dependencies ?? {})) {
     const configured = expected.dependencies?.[name] ?? "";
     const valid = workspaces.has(name)
-      ? configured === "workspace:^" &&
-        range === `^${(await readWorkspace(name)).manifest.version}`
+      ? configured.startsWith("workspace:") &&
+        range ===
+          publishedRange(
+            configured,
+            (await readWorkspace(name)).manifest.version,
+          )
       : range === configured && Bun.semver.satisfies(configured, configured);
     if (!valid) {
       throw new Error(
@@ -340,7 +383,9 @@ export async function pack(names: string[], destination: string) {
               const workspace = workspaces.get(dependency);
               return [
                 dependency,
-                workspace ? `^${workspace.manifest.version}` : range,
+                workspace
+                  ? publishedRange(range, workspace.manifest.version)
+                  : range,
               ];
             },
           ),

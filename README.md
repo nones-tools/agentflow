@@ -6,8 +6,13 @@ AgentFlow is a local Bun/TypeScript control plane for running validated
 multi-agent plans against a local provider adapter. The npm package
 `@nones/agentflow` provides the `agentflow` command.
 
-Each Bun workspace is a separate npm package with its own release. Check the
-version npm installs when using this README with an earlier release. See
+For your own CLI or application, install just `@nones/agentflow-core`. It
+exposes the runtime and integration contracts. Supply your own adapters and
+strategies or add only the published extensions your application needs.
+[Run the core-only example](examples/core.ts).
+
+The CLI installs core and the command parser. The other workspaces are opt-in
+npm packages. They share one release version. See
 [docs/release.md](docs/release.md) for package verification and publication.
 
 | Workspace                                                  | Responsibility                                                                           |
@@ -32,7 +37,7 @@ argument parsing.
 - [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates.
 - [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.
 - [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
-- [docs/release.md](docs/release.md) — per-package verification, dry-runs and the release workflow.
+- [docs/release.md](docs/release.md) — batch verification, dry-runs and the release workflow.
 - [test/README.md](test/README.md) — the offline, deterministic test harness.
 - [skills/README.md](skills/README.md) — installable agent instructions for workflows, Beads and custom modules.
 - Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [OpenCode provider](providers/opencode/README.md), [Codex provider](providers/codex/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
@@ -51,7 +56,7 @@ The repository ships source only. `bun run build` writes generated output under
 neither is tracked in Git. `verify` checks formatting, source imports, types,
 workspace builds, tests and installation from packaged artifacts. Bun executes
 the installed `agentflow` command from the packaged `src/main.ts` source. See
-[docs/release.md](docs/release.md) for a single-workspace dry-run.
+[docs/release.md](docs/release.md) for a batch dry-run.
 
 ## Install
 
@@ -68,8 +73,8 @@ checkout.
 
 For project scripts, add the packages they import directly. For example,
 `bun add @nones/agentflow @nones/agentflow-beads` installs the server bootstrap
-and Beads module used by the module example below. Each package has its own
-version and can be upgraded on its own.
+and Beads module used by the module example below. Keep the packages your
+project uses on the same AgentFlow version.
 
 Do not install the private workspace root. Use the Bun workspace for
 development and the published packages for consumers.
@@ -104,55 +109,48 @@ script (trusted TS/JS) --import--> CLI process --socket--> local core daemon
 
 ## Quick start
 
-Create `agentflow.config.json` (or pass `--config`):
-
-```json
-{
-  "defaultProfile": { "env": "AGENTFLOW_PROFILE", "fallback": "local" },
-  "profiles": {
-    "local": {
-      "adapter": "opencode",
-      "endpoint": "http://127.0.0.1:4096",
-      "model": "provider/default-model",
-      "quotaGroup": "local",
-      "maxConcurrent": 2,
-      "initialConcurrent": 1,
-      "startsPerSecond": 1,
-      "auth": {
-        "type": "header",
-        "name": "Authorization",
-        "ref": "env:OPENCODE_AUTHORIZATION"
-      }
-    }
-  }
-}
-```
-
-The endpoint must be a local OpenCode endpoint. Authentication is referenced
-only through provider settings; never put a token, cookie or credential file
-content in the config. The CLI does not inspect OpenCode's auth stores.
-
-For a plain HTTP Authorization header, `ref` names an environment variable
-whose value is the complete header value (for example `Basic ...`). A bare
-`env:NAME`/`$NAME` credential reference is also accepted. The CLI resolves only
-explicit environment references from its injected environment, passes the value
-straight to the provider's `resolveCredential` callback, and never prints or
-inventories it. The `providers` and `doctor` commands never include the value.
-
-Start the daemon:
+Install the pieces this project uses.
 
 ```sh
-bun apps/cli/src/main.ts serve --config agentflow.config.json
+bun add -D @nones/agentflow @nones/agentflow-opencode @nones/agentflow-strategy-workflow
+agentflow init --format ts
 ```
 
-Run an example from another terminal:
+Register the provider and strategy in the project's `agentflow.ts`.
+
+```ts
+import { defineConfig } from "@nones/agentflow";
+import { createOpenCodeAdapter } from "@nones/agentflow-opencode";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
+
+export default defineConfig({
+  providers: [createOpenCodeAdapter()],
+  strategies: [workflowStrategy],
+  defaultProfile: "local",
+  profiles: {
+    local: {
+      adapter: "opencode",
+      endpoint: "http://127.0.0.1:4096",
+      model: "opencode-go/deepseek-v4.1-flash",
+    },
+  },
+});
+```
+
+Use a model your local service exposes. When the service requires credentials,
+configure the adapter with an explicit credential resolver and use a reference
+in the profile. Review the config and trust it before starting the daemon.
 
 ```sh
-bun apps/cli/src/main.ts run examples/workflow.ts --config agentflow.config.json
-bun apps/cli/src/main.ts runs --config agentflow.config.json
-bun apps/cli/src/main.ts status <run-id> --config agentflow.config.json
-bun apps/cli/src/main.ts watch <run-id> --config agentflow.config.json
+agentflow config trust ./agentflow.ts
+agentflow models --all
+agentflow serve
 ```
+
+In a second terminal run `agentflow run workflow.ts`. The starter imports the
+strategy it needs and passes it to `flow.start({ strategy: workflowStrategy, input })`.
+The daemon executes the registered instance and receives only its ID and the
+serializable input over the socket.
 
 ## Configuration
 
@@ -196,7 +194,7 @@ file yields an empty profile set (useful for `providers`, `doctor`, or
 }
 ```
 
-- `adapter` is the provider adapter ID. Use `"opencode"` in v0.1. Different
+- `adapter` is the ID of an explicitly registered provider adapter. Different
   profile IDs can select the same adapter and use different OpenCode
   configurations. A single run may not mix adapters.
 - `endpoint` is normalized into `settings.endpoint` for the provider. It may be
@@ -205,8 +203,8 @@ file yields an empty profile set (useful for `providers`, `doctor`, or
 - `settings` is passed through to the adapter. Only references belong here; the
   CLI never reads credential stores or auth databases.
 - `auth` is a non-inlined provider authentication reference. It is copied to
-  `settings.auth` and handed to the adapter's injected credential resolver,
-  which resolves only explicit environment references.
+  `settings.auth` and handed to the provider adapter. Configure its credential resolver
+  when using a reference.
 - `model`, `quotaGroup`, `maxConcurrent`, `initialConcurrent` and
   `startsPerSecond` are copied into core's profile shape.
 - `defaultProfile` may be a profile ID, an environment reference, or
@@ -238,24 +236,24 @@ All data commands write deterministic JSON to stdout (`--compact` produces one
 line). Diagnostics and errors go to stderr. `--help` works before config is
 loaded and before any connection is attempted.
 
-| Command                         | Purpose                                                                                      |
-| ------------------------------- | -------------------------------------------------------------------------------------------- |
-| `serve`                         | compose core, the OpenCode adapter and the three strategies, then listen on the local socket |
-| `run <file.ts\|file.js>`        | load a trusted script and call its default export with the flow facade                       |
-| `runs`                          | list known runs                                                                              |
-| `status <run-id>`               | show one run snapshot                                                                        |
-| `watch <run-id>`                | stream events as newline-delimited JSON                                                      |
-| `attach <run-id> [agent-id]`    | watch an agent's event stream, optionally send lines interactively                           |
-| `append <run-id>`               | atomically append waves from JSON or a file                                                  |
-| `send <run-id> <agent-id>`      | deliver a message to an existing native session                                              |
-| `seal <run-id>`                 | stop accepting new work and wait for admitted work                                           |
-| `cancel <run-id>`               | request cancellation                                                                         |
-| `resume <run-id> <agent-id>`    | resume a paused/blocked agent, optionally with feedback                                      |
-| `providers`                     | list configured profiles without secrets                                                     |
-| `doctor`                        | check config, socket, state and provider health                                              |
-| `limits`                        | show shared quota state                                                                      |
-| `board`                         | operate the local Beads board through `createBoard`                                          |
-| `output <run-id> <artifact-id>` | write the selected declared artifact to stdout or `--to`                                     |
+| Command                         | Purpose                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------ |
+| `serve`                         | start core with the explicitly registered extensions on the local socket |
+| `run <file.ts\|file.js>`        | load a trusted script and call its default export with the flow facade   |
+| `runs`                          | list known runs                                                          |
+| `status <run-id>`               | show one run snapshot                                                    |
+| `watch <run-id>`                | stream events as newline-delimited JSON                                  |
+| `attach <run-id> [agent-id]`    | watch an agent's event stream, optionally send lines interactively       |
+| `append <run-id>`               | atomically append waves from JSON or a file                              |
+| `send <run-id> <agent-id>`      | deliver a message to an existing native session                          |
+| `seal <run-id>`                 | stop accepting new work and wait for admitted work                       |
+| `cancel <run-id>`               | request cancellation                                                     |
+| `resume <run-id> <agent-id>`    | resume a paused/blocked agent, optionally with feedback                  |
+| `providers`                     | list configured profiles without secrets                                 |
+| `doctor`                        | check config, socket, state and provider health                          |
+| `limits`                        | show shared quota state                                                  |
+| `board`                         | operate the local Beads board through `createBoard`                      |
+| `output <run-id> <artifact-id>` | write the selected declared artifact to stdout or `--to`                 |
 
 Global options accepted by every command:
 
@@ -277,10 +275,8 @@ Global options accepted by every command:
 agentflow serve [--config <path>] [--profile <id>] [--socket <path>] [--state-dir <path>]
 ```
 
-The CLI loads the config, resolves the default profile, builds one adapter per
-configured adapter ID from `@nones/agentflow-opencode`, registers
-`agentStrategy`, `workflowStrategy` and `goalStrategy`, and calls core `serve`
-exactly once. Core `serve` composes and owns its engine; the CLI never creates a
+The CLI resolves the default profile and passes the explicitly registered
+adapters and strategies to core `serve`. Core `serve` composes and owns its engine; the CLI never creates a
 second engine. The CLI passes core's required `Profile[]` (sorted by profile
 ID), waits for `serve` to resolve after the socket is listening, and only then
 writes the readiness diagnostic to stderr. The returned `ServeHandle` is owned
@@ -297,9 +293,12 @@ The file must exist and have a `.ts`, `.js`, `.mjs`, `.cjs`, `.mts` or `.cts`
 extension. Its default export must be an async (or sync) function:
 
 ```ts
-export default async function (flow) {
+import type { FlowFacade } from "@nones/agentflow";
+import { workflowStrategy } from "@nones/agentflow-strategy-workflow";
+
+export default async function (flow: FlowFacade) {
   const run = await flow.start({
-    strategy: "workflow",
+    strategy: workflowStrategy,
     input: {/* RunPlan */},
   });
   await flow.waitWave(run.id, "wave-1");
@@ -471,7 +470,7 @@ Modules must have unique lowercase ids and globally unique exact operation names
 namespaced by the module id. Disabled or duplicate registries are rejected at
 startup. See [docs/modules.md](docs/modules.md) for the interface and boundary.
 
-The only bundled module is `@nones/agentflow-beads`. It is read-only unless the
+The separately installed Beads module is `@nones/agentflow-beads`. It is read-only unless the
 trusted caller opts in to writes:
 
 ```ts
@@ -533,15 +532,15 @@ Scripts are trusted `.ts` or `.js` files; Bun loads either directly.
 - `examples/workflow.js` — a workflow loaded directly from JavaScript
 - `examples/goal.ts` — same-session structured goal loop
 - `examples/server.ts` — programmatic server bootstrap through the `./server` subpath
-- `examples/agentflow.config.json` — local, secret-free profile
+- `examples/core.ts` — embed core without installing the AgentFlow CLI or any extensions
+- `examples/agentflow.config.ts` — explicit provider and strategy registration
+- `examples/agentflow.config.json` — data-only profile settings for a configured daemon
 
 ## Release
 
-Each workspace is published independently under its own npm name and version.
-There is no root lockstep version and no single all-package publish. Local
-release dry-runs, per-package GitHub workflow inputs and npm Trusted Publisher
-setup are tracked in [docs/release.md](docs/release.md). No push, tag or publish
-is performed from this checkout.
+All eight npm packages share a version. A single CI run verifies, packs and
+submits the set in dependency order. See [the release guide](docs/release.md)
+for local dry-runs and npm Trusted Publishing.
 
 ## Exit codes
 

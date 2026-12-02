@@ -102,6 +102,10 @@ isolated state/work directories and cleans up the socket, daemon and temp dirs.
 
 ## Optional: core contract without a built CLI
 
+`bun run pack:check` also installs the core tarball alone and runs
+`examples/core.ts` using a local adapter and strategy. Separate fixtures
+test the CLI alone and the CLI with only OpenCode and the workflow strategy.
+
 The core suite imports the workspace package by name and uses a deterministic
 in-process adapter and strategy:
 

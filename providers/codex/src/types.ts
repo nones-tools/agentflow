@@ -1,122 +1,30 @@
-/**
- * Structural copies of the shared AgentFlow contracts.
- *
- * The provider deliberately keeps its own declarations so that importing the
- * adapter never loads `@nones/agentflow-core` (which owns the server). These
- * shapes are assignable to the contract shapes in `docs/contracts.md`.
- */
+import type {
+  Profile,
+  ProviderAdapter,
+  ProviderModel,
+} from "@nones/agentflow-core/types";
 
-export interface Profile {
-  id: string;
-  adapter: string;
-  settings: Record<string, unknown>;
-  model?: string;
-  quotaGroup?: string;
-  maxConcurrent?: number;
-  initialConcurrent?: number;
-  startsPerSecond?: number;
-}
-
-export interface AgentSpec {
-  id: string;
-  prompt: string;
-  cwd: string;
-  profile?: string;
-  model?: string;
-  settings?: Record<string, unknown>;
-  strategy?: string;
-  strategyInput?: unknown;
-}
-
-export type TurnStatus =
-  "succeeded" | "failed" | "interrupted" | "rate_limited";
-
-export interface RateLimitInfo {
-  reason: "concurrency" | "rate" | "quota" | "unknown";
-  retryAfterMs?: number;
-  safeToRetry: boolean;
-}
-
-export interface TurnResult {
-  status: TurnStatus;
-  text?: string;
-  error?: string;
-  rateLimit?: RateLimitInfo;
-  artifacts?: Record<string, unknown>;
-}
-
-export interface ProviderEvent {
-  type: string;
-  data?: unknown;
-}
-
-export interface TurnRequest {
-  sessionId: string;
-  turnId: string;
-  agent: AgentSpec;
-  profile: Profile;
-  prompt: string;
-  signal?: AbortSignal;
-  /** Receipt from an earlier, possibly ambiguous, submission. */
-  receipt?: string;
-  onReceipt?: (id: string, nativeSessionId?: string) => void;
-  sessionConfiguration?: SessionConfiguration;
-  onEvent?: (event: ProviderEvent) => void;
-}
-
-export interface SendRequest {
-  sessionId: string;
-  agent: AgentSpec;
-  profile: Profile;
-  prompt: string;
-  delivery: "steer" | "queue";
-  messageId: string;
-}
-
-export interface CancelRequest {
-  sessionId: string;
-  agent: AgentSpec;
-  profile: Profile;
-}
-
-export interface ProviderAdapter {
-  id: string;
-  open(
-    agent: AgentSpec,
-    profile: Profile,
-    session?: SessionConfiguration,
-  ): Promise<string>;
-  turn(request: TurnRequest): Promise<TurnResult>;
-  reconcile?(request: TurnRequest): Promise<TurnResult | undefined>;
-  send(request: SendRequest): Promise<{ receipt?: string }>;
-  cancel(request: CancelRequest): Promise<void>;
-  doctor(profile: Profile): Promise<unknown>;
-}
-
-export interface SessionPermission {
-  action: string;
-  resource: string;
-  effect: "allow" | "deny";
-}
-
-export interface SessionConfiguration {
-  instructions?: string;
-  permissions?: readonly SessionPermission[];
-}
+export type {
+  AgentSpec,
+  CancelRequest,
+  Profile,
+  ProviderAdapter,
+  ProviderEvent,
+  RateLimitInfo,
+  SendRequest,
+  SessionConfiguration,
+  SessionPermission,
+  TurnRequest,
+  TurnResult,
+  TurnStatus,
+} from "@nones/agentflow-core/types";
 
 /**
  * One entry of the adapter model inventory. `id` is the exact value that must
  * be passed to the native CLI (`--model`); it is never re-derived or
  * normalized by a consumer.
  */
-export interface ModelInfo {
-  id: string;
-  label?: string;
-  provider?: string;
-  description?: string;
-  default?: boolean;
-  reasoningEfforts?: string[];
-}
+export type ModelInfo = ProviderModel;
 
 /** Read-only model inventory surface exposed by the Codex adapter. */
 export interface ModelInventoryAdapter extends ProviderAdapter {

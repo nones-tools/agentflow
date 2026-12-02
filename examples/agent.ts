@@ -2,13 +2,14 @@
  * Single-agent example.
  *
  * Run with:
- *   agentflow run examples/agent.ts --config agentflow.config.json
+ *   agentflow run examples/agent.ts --config examples/agentflow.config.ts
  */
 import type { FlowFacade } from "@nones/agentflow";
+import { agentStrategy } from "@nones/agentflow-strategy-agent";
 
 export default async function agentExample(flow: FlowFacade) {
   const run = await flow.start({
-    strategy: "agent",
+    strategy: agentStrategy,
     input: {
       agent: {
         id: "explorer",

@@ -61,8 +61,8 @@ belong under `.tmp/` or an OS temporary directory and must not be committed.
 
 ## Repository layout and conventions
 
-Every workspace under `apps/`, `strategy/`, `providers/` and `modules/` is an
-independent npm package with its own version and explicit exports:
+Every workspace under `apps/`, `strategy/`, `providers/` and `modules/` is a
+separate npm package with explicit exports. Release versions are shared:
 
 | Workspace            | Package                              |
 | -------------------- | ------------------------------------ |
@@ -72,12 +72,13 @@ independent npm package with its own version and explicit exports:
 | `strategy/workflow`  | `@nones/agentflow-strategy-workflow` |
 | `strategy/goal`      | `@nones/agentflow-strategy-goal`     |
 | `providers/opencode` | `@nones/agentflow-opencode`          |
+| `providers/codex`    | `@nones/agentflow-codex`             |
 | `modules/beads`      | `@nones/agentflow-beads`             |
 
 Import other workspaces by their public package names. Keep relative
 TypeScript and JavaScript module specifiers extensionless; extensions belong in
-package export targets and concrete filenames. Do not add a root lockstep
-version, a coordinated tag or an all-package publish.
+package export targets and concrete filenames. Internal dependencies use the
+exact version from the shared release set.
 
 Core owns scheduling, persistence, quotas, the local socket server and the
 shared contracts. The CLI owns the trusted script loader, configuration and
@@ -164,7 +165,7 @@ runtime download, CLI config discovery or global provider registration. Read
    malformed operations, cancelled calls, same-session continuation and any
    writes. Document the module and update the affected skill.
 
-The bundled Beads module is the reference implementation. `agentflow board`
+The optional Beads package is the reference module implementation. `agentflow board`
 must keep working without the agent module enabled.
 
 ## Public API, docs and skills
@@ -225,18 +226,16 @@ State in the pull request which commands ran and their results, the affected
 workspace or package, any public API impact and the synthetic nature of the
 test inputs. If a check could not run, say why rather than omitting it.
 
-Do not edit `.github/workflows/verify.yml` or `.github/workflows/release.yml`
-as part of a feature change. Propose workflow changes separately; the release
-workflow selects and validates exactly one workspace per run.
+The release workflow verifies and packs the entire version set from a single
+commit. Verify the isolated core-only and selective CLI installations when
+changing package exports or dependencies.
 
 ## Releases and versioning
 
-Each workspace is versioned, tagged and published independently. A feature pull
-request normally does not bump versions. Maintainers choose the workspace and
-version, run the release workflow on `main`, and verify the npm result before
-publishing GitHub assets. A pending or local release is not evidence that a
-version is on npm; the registry is authoritative.
+All eight public packages share the release version. A feature pull request
+normally does not bump versions. Maintainers run the coordinated release
+workflow on `main` and verify whether each version is available in npm.
 
 See [docs/release.md](docs/release.md) for dry-runs, Trusted Publisher setup and
-the per-package release inputs. Do not claim an unreleased change is available
+the batch release inputs. Do not claim an unreleased change is available
 from npm.

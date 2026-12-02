@@ -1,11 +1,11 @@
 # AgentFlow implementation interfaces
 
-Code owners may propose amendments to the coordinator. Until agreed, use these shared names and shapes. Core defines and exports them from `@nones/agentflow-core`. Type-only imports avoid loading the server inside strategies/providers. Each package provides named exports and keeps its own version; no root lockstep release couples them. Keep local relative TypeScript and JavaScript specifiers extensionless; extensions belong only in package export targets and concrete file paths.
+Core defines and exports the integration contracts from `@nones/agentflow-core`. Type-only imports avoid loading the server inside strategies and providers. The packages share a release version and each has explicit exports. Keep local relative TypeScript and JavaScript specifiers extensionless.
 
 ## Wire plan and provider
 
 - `Profile = { id: string; adapter: string; settings: Record<string, unknown>; model?: string; quotaGroup?: string; maxConcurrent?: number; initialConcurrent?: number; startsPerSecond?: number }`.
-- `AgentSpec = { id: string; prompt: string; cwd: string; profile?: string; model?: string; settings?: Record<string, unknown>; strategy?: string; strategyInput?: unknown }`.
+- `AgentSpec = { id: string; prompt: string; cwd: string; profile?: string; model?: string; preset?: string; settings?: Record<string, unknown>; strategy?: string; strategyInput?: unknown }`.
 - `WaveSpec = { id: string; agents: AgentSpec[] }`.
 - `ArtifactDeclaration = { id: string; type: "json" | "text" | "file"; required?: boolean; schema?: Record<string, unknown> }`.
 - `RunPlan = { waves: WaveSpec[]; profile?: string; artifacts?: ArtifactDeclaration[]; sealed?: boolean }`.
@@ -30,8 +30,13 @@ run and agent statuses before reading results. `agentDefaults` and a selected
 `preset` are resolved before an agent is stored. The daemon keeps the admitted
 settings across recovery.
 
+A script can pass an imported `Strategy` to `flow.start()`. The CLI sends its
+ID and serializable input. The daemon binds the ID to the strategy registered
+in its config. An application can use the same registry directly with
+`createEngine({ adapters, strategies, ... })` from core.
+
 - OpenCode exports `createOpenCodeAdapter(options?)`. Settings support a named local endpoint and authentication reference (read only by HTTP client, never inventory credentials). Port discovery/change requires deliberate profile configuration. Native JSON/SSE mapping is tested against recorded synthetic fixtures.
-- `@nones/agentflow-beads` exports a narrow injectable command runner, `createBoard({cwd, exec?})` supporting ready, show, claim, status, close, unblock, and the optional `createBeadsModule({cwd, write?, ...})` server module. CLI board commands use typed direct imports; the agent module registration is programmatic and off by default.
+- `@nones/agentflow-beads` exposes `createBoard({ cwd, exec? })` and the optional `createBeadsModule({ cwd, write?, ... })`. Board commands resolve the separately installed package for the project. Agent module registration is explicit.
 - JS/TS workflow files export default async `(flow) => { ... }`. CLI injects client facade with start/append/status/send/seal and waitWave/output helpers. Initial user examples and a server bootstrap script live under examples/.
 
 ## Workflow operations (0.2, in progress)

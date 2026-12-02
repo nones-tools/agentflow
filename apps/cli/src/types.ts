@@ -1,10 +1,9 @@
 /**
- * Structural copies of the shared wire shapes.
+ * Shared wire shapes used by the CLI.
  *
- * These are intentionally local to the CLI so that help, parsing, config and
- * tests do not need to load the core server package at runtime. Type-only
- * imports are erased, so the native snapshots below stay exactly aligned with
- * `@nones/agentflow-core` without loading its server code.
+ * Canonical names are type-only aliases of `@nones/agentflow-core/types`, so
+ * they stay exactly aligned without loading core's server code at runtime.
+ * Only the CLI-local envelopes and the typed script request are declared here.
  */
 
 import type {
@@ -12,10 +11,16 @@ import type {
   AgentSnapshot as CoreAgentSnapshot,
   AgentSpec as CoreAgentSpec,
   AgentStatus,
+  ArtifactDeclaration as CoreArtifactDeclaration,
   ArtifactSnapshot,
+  Profile as CoreProfile,
+  RunPlan as CoreRunPlan,
+  RunRequest as CoreRunRequest,
   RunSnapshot as CoreRunSnapshot,
   RunStatus,
+  Strategy,
   WaveSnapshot as CoreWaveSnapshot,
+  WaveSpec as CoreWaveSpec,
   WaveStatus,
 } from "@nones/agentflow-core/types";
 
@@ -28,11 +33,27 @@ export type AgentSnapshot = CoreAgentSnapshot;
 /** Canonical per-wave state returned by core. */
 export type WaveSnapshot = CoreWaveSnapshot;
 
+/** Canonical run profile shared with core. */
+export type Profile = CoreProfile;
+
+/** Canonical wave specification shared with core. */
+export type WaveSpec = CoreWaveSpec;
+
+/** Canonical artifact declaration shared with core. */
+export type ArtifactDeclaration = CoreArtifactDeclaration;
+
+/** Canonical run plan shared with core. */
+export type RunPlan = CoreRunPlan;
+
+/** Canonical serialized start request. `strategy` is always an ID on the wire. */
+export type RunRequest = CoreRunRequest;
+
 export type {
   AgentResultSnapshot,
   AgentStatus,
   ArtifactSnapshot,
   RunStatus,
+  Strategy,
   WaveStatus,
 };
 
@@ -40,51 +61,23 @@ export interface Writer {
   write(chunk: string | Uint8Array): unknown;
 }
 
-export interface Profile {
-  id: string;
-  adapter: string;
-  settings: Record<string, unknown>;
-  model?: string;
-  quotaGroup?: string;
-  maxConcurrent?: number;
-  initialConcurrent?: number;
-  startsPerSecond?: number;
-}
+/**
+ * A strategy instance imported by a trusted script, or the legacy wire ID.
+ *
+ * Scripts normally pass the imported instance directly:
+ * `flow.start({ strategy: workflowStrategy, input })`. Only the instance's
+ * `id` crosses the socket; no method is called or serialized. The string form
+ * stays accepted so existing scripts and hand-written JSON keep working.
+ */
+export type StrategyRef = Strategy | string;
 
-export interface WaveSpec {
-  id: string;
-  agents: AgentSpec[];
-}
-
-export interface ArtifactDeclaration {
-  id: string;
-  type: "json" | "text" | "file";
-  required?: boolean;
-  schema?: Record<string, unknown>;
-}
-
-export interface RunPlan {
-  waves: WaveSpec[];
-  profile?: string;
-  artifacts?: ArtifactDeclaration[];
-  sealed?: boolean;
-}
-
-export interface RunRequest {
-  id?: string;
-  strategy: string;
-  input: unknown;
-  profile?: string;
-  /** Optional mutable display name persisted with the run. Names may repeat. */
-  name?: string;
-  /** Canonical project directory; a project ID is derived from it. */
-  projectDir?: string;
-  /** Canonical project identity; defaults to the project directory's ID. */
-  projectId?: string;
-  /** SHA-256 of the script entry that issued this start, when known. */
-  scriptDigest?: string;
-  /** Identity shared by every run created by one script invocation. */
-  invocationId?: string;
+/**
+ * Request shape accepted by `FlowFacade.start` in the CLI process. The raw
+ * `RunRequest` remains the serialized wire shape; `start` narrows this typed
+ * request to a strategy ID before calling the client.
+ */
+export interface ScriptRunRequest extends Omit<RunRequest, "strategy"> {
+  strategy: StrategyRef;
 }
 
 /** Operator receipt: a durable record of one applied lifecycle change. */
@@ -247,7 +240,7 @@ export interface FlowOutputOptions {
 }
 
 export interface FlowFacade {
-  start(request: RunRequest): Promise<RunSnapshot>;
+  start(request: ScriptRunRequest): Promise<RunSnapshot>;
   /**
    * Wait for one wave (when a wave id is given) or for every wave in the run.
    * A named wait returns the canonical wave; a run wait returns its snapshot.

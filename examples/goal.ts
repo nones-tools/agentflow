@@ -6,13 +6,14 @@
  * rather than a false success.
  *
  * Run with:
- *   agentflow run examples/goal.ts --config agentflow.config.json
+ *   agentflow run examples/goal.ts --config examples/agentflow.config.ts
  */
 import type { FlowFacade } from "@nones/agentflow";
+import { goalStrategy } from "@nones/agentflow-strategy-goal";
 
 export default async function goalExample(flow: FlowFacade) {
   const run = await flow.start({
-    strategy: "goal",
+    strategy: goalStrategy,
     input: {
       goal: "Make `bun test apps/cli` pass without changing unrelated files.",
       maxTurns: 6,

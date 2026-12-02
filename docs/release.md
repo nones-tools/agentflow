@@ -1,8 +1,8 @@
 # AgentFlow releases
 
-Each Bun workspace owns its npm package version. Bump the target workspace's `package.json` when releasing it. Bun packs `workspace:^` dependencies as caret ranges based on their checked-out versions. See the [package map](../README.md) for all workspace names.
+The eight public npm workspaces are one lockstep release: they share a version, use exact internal pins (`workspace:*`), and are verified, packed and released together. One `release.yml` dispatch prepares the whole set, one npm action covers all eight archives, and one GitHub release carries all eight tarballs. See the [package map](../README.md) for the workspace names.
 
-The workflows follow the separate verification, npm and GitHub release jobs in `nones-mcp`. [Reference verify run](https://github.com/nones-tools/nones-mcp/actions/runs/45843945510), [reference npm release](https://github.com/nones-tools/nones-mcp/actions/runs/45841542324).
+Preparing a release does not change versions. Every workspace `package.json`, the root manifest and `bun.lock` are updated by the version-bump change before the workflow runs.
 
 ## Verify locally
 
@@ -10,48 +10,48 @@ The workflows follow the separate verification, npm and GitHub release jobs in `
 bun install --frozen-lockfile
 bun run verify
 bun run pack:check
+bun run release:dry-run
 bun run release:dry-run --package @nones/agentflow-core
 ```
 
-`verify` checks formatting, types, imports, build, tests and package consumption. `pack:check` installs the tarballs in an isolated Bun project. `release:dry-run` selects one workspace and checks its release artifact locally. These commands are read-only: they do not publish to npm, create tags or touch GitHub releases.
+`verify` checks formatting, types, imports, build, tests and package consumption. `pack:check` installs the tarballs in an isolated Bun project. `release:dry-run` performs the same pack and install smoke test as the release workflow for the whole set, or for one `--package`. These commands are read-only: they do not publish to npm, create tags or touch GitHub releases.
 
-## Release one workspace
+## Release the set
 
-Run the `release.yml` workflow on `main` and choose `package` plus one of:
+Run `release.yml` on `main` and choose:
 
-- `publish: true` — publish the package to npm with the Trusted Publisher, then create or update its GitHub release only if npm publication succeeded.
-- `stage: true` — submit the verified package to npm via the Trusted Publisher. Approve it with npm 2FA after the job prints the staging ID. Use `github_release: true` as well if a GitHub Release should carry the verified artifact while npm approval is pending.
-- `publish: false`, `github_release: true` — create or update only the GitHub release while the npm job is skipped. This is the opt-in bootstrap path for GitHub assets.
-- All three `false` — verify, pack and upload an Actions artifact.
+- `npm: none` — only verify, pack and upload the Actions artifact.
+- `npm: stage` — submit all eight verified archives to npm with the Trusted Publisher. The job prints one `npm stage approve <id>` command per package for the maintainer to approve across the set.
+- `npm: publish` — publish all eight archives with the Trusted Publisher in dependency order.
+- `github_release: true` — create or update the single GitHub suite release from the prepared archives. Combine it with any npm choice, or use it with `npm: none` when npm OIDC is unavailable.
+- `version` — the expected lockstep version, defaulting to the version being released (currently `0.6.0`). Preparation fails unless every workspace manifest carries that one version.
 
-Select one of direct publication or staging. For staged versions, approve
-packages in dependency order. A staging receipt confirms upload only.
-Check npm availability again after the maintainer's approval.
+A real npm or GitHub release requires the canonical `nones-tools/agentflow` repository and the `main` branch. The `concurrency` group is the fixed `release` lock, so two batches cannot interleave. npm staging or publication additionally requires `NPM_TRUSTED_PUBLISHER_ENABLED=1` in GitHub Actions variables; without it, run the GitHub-only path.
 
-A real npm or GitHub release requires the canonical `nones-tools/agentflow` repository and the `main` branch. npm publication additionally requires `NPM_TRUSTED_PUBLISHER_ENABLED=1` in GitHub Actions variables. The `prepare` job packs and smoke-tests the selected workspace, then uploads `package.tgz` and `release.json` with its name, version, commit SHA, tag, asset name and SHA-256. A publishing run also checks that the package's dependency ranges are available on npm. Stable versions get the `latest` npm tag and prereleases get `next`.
+The `prepare` job checks out the dispatched commit, runs `bun run verify`, then packs and install-smoke-tests all eight workspaces. It guards the exact candidate and the lockstep version before writing anything: the commit must be the checked-out `HEAD`, all eight manifests must share `version`, and that version must equal the workflow input. It then writes one `.tgz` per workspace plus `checksums.txt` and `release.json`, and uploads them as `agentflow-release-<run_id>`.
 
-When `publish` is `true`, the GitHub release job depends on both `prepare` and `npm` and requires npm success. A failed npm job never produces GitHub assets that look like a successful publication. The `github_release` input without `publish` deliberately bypasses that dependency because the npm job is skipped during bootstrap.
+`release.json` records the suite, version, commit, suite tag, the suite SHA-256 (the digest of `checksums.txt`) and one `name`, `version`, `asset`, `sha256` entry per workspace. Every consumer re-reads the downloaded archives and re-checks the package identity, lockstep version, commit, asset name, tarball SHA-256 and suite SHA-256 before using them, so the Actions artifact cannot drift from the verified checkout.
 
-## GitHub release assets
+## npm publication
 
-Each workspace gets its own tag and release, independent of other packages:
+The npm job downloads the prepared artifact, verifies the whole batch and then walks the workspaces in dependency order: core first, then the providers, Beads, the strategies and finally the CLI. It preflights the registry before the first npm write. Each version must be absent or already present with a byte-identical tarball; anything else stops the batch. Re-running the npm job with the same prepared artifact after a partial publication is therefore safe: matching packages are reported and skipped, and the remaining packages continue. `checksums.txt` is in `sha256sum -c` format.
 
-| Workspace                | Example tag              | Example asset                     |
-| ------------------------ | ------------------------ | --------------------------------- |
-| `@nones/agentflow-core`  | `agentflow-core-v0.1.0`  | `nones-agentflow-core-0.1.0.tgz`  |
-| `@nones/agentflow`       | `agentflow-v0.1.0`       | `nones-agentflow-0.1.0.tgz`       |
-| `@nones/agentflow-beads` | `agentflow-beads-v0.1.0` | `nones-agentflow-beads-0.1.0.tgz` |
+Staged runs surface each staging ID in the job summary and the run log. A staging receipt confirms upload only; approve the staged versions in dependency order and check the registry afterwards. The npm step uses GitHub OIDC and `npm publish`/`npm stage publish` with `--provenance`. No npm token, shared publish secret or token fallback is configured.
 
-The GitHub release job downloads the exact artifact produced by `prepare` and re-verifies its package identity, commit, tag, asset name and SHA-256 before using it. It then attaches the correctly named `.tgz` and `release.json` to the release. The tarball is the same verified workspace package that npm publishes; there is no second registry, alternate scope or separate copy.
+Configure the Trusted Publisher for every one of the eight package names on npm for owner `nones-tools`, repository `agentflow` and workflow `release.yml`, allowing the npm stage and publish actions used here. Use a GitHub-hosted runner, because provenance requires OIDC. If npm trust is not available for the batch (for example an npm `E403` response or a missing repository variable), run the workflow with `npm: none` and `github_release: true` so the GitHub suite release still ships the verified archives. A new package can also be staged and approved once by an authorized maintainer with npm 2FA, after which the Trusted Publisher covers future versions. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/) · [Approval on npm](https://docs.npmjs.com/staged-publishing/#approve-a-staged-package)
 
-The command is idempotent. An existing release gets its assets replaced with `--clobber`. A new release is created at the verified commit with GitHub-generated notes. When a previous tag exists for the same package, it is passed as `--notes-start-tag` so generated notes stay scoped to that package rather than another workspace's release. If the tag already exists, it must point at the verified commit. Prerelease versions are created with `--prerelease`. Stable non-CLI packages use `--latest=false`; only a stable `@nones/agentflow` CLI release is marked repository Latest, so releasing an adapter or strategy cannot displace the CLI.
+## GitHub suite release
 
-## npm Trusted Publisher
+The set has one tag and one GitHub release:
 
-Core, OpenCode and Codex can be published independently. Release core before Beads and the three strategies that depend on it. Release the CLI after its dependencies are available.
+| Tag                | Assets                                                                                                                                                                                                                                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agentflow-v0.6.0` | `nones-agentflow-core-0.6.0.tgz`, `nones-agentflow-opencode-0.6.0.tgz`, `nones-agentflow-codex-0.6.0.tgz`, `nones-agentflow-beads-0.6.0.tgz`, `nones-agentflow-strategy-agent-0.6.0.tgz`, `nones-agentflow-strategy-workflow-0.6.0.tgz`, `nones-agentflow-strategy-goal-0.6.0.tgz`, `nones-agentflow-0.6.0.tgz`, `checksums.txt`, `release.json` |
 
-The npm step uses GitHub OIDC. Configure the selected package's Trusted Publisher on npm for owner `nones-tools`, repository `agentflow`, and workflow `release.yml`. Enable the chosen npm action for that connection and use a GitHub-hosted runner. The OIDC step uses npm CLI for publication and provenance; no npm token or secret fallback is configured. Local development, package preparation, artifact verification and GitHub release automation use Bun. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/) · [Approval on npm](https://docs.npmjs.com/staged-publishing/#approve-a-staged-package)
+The GitHub release job depends on `prepare` and, when an npm action is selected, on npm success. A failed or unapproved npm batch never produces GitHub assets that look like a successful publication. With `npm: none`, the GitHub job is the deliberate GitHub-only path.
 
-If the package is new and npm does not expose its settings yet, an authorized maintainer can stage the verified first tarball and approve it with npm 2FA, then configure the Trusted Publisher for future versions. The `github_release` input can publish the GitHub assets before npm trust is configured. [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
+The command is idempotent. An existing release gets its assets replaced with `--clobber`, and a rerun re-verifies every archive first. A new release is created at the verified commit with GitHub-generated notes. When a previous suite tag exists (`agentflow-v0.5.0`), it is passed as `--notes-start-tag` so generated notes stay scoped to the suite. Prerelease versions are created with `--prerelease`; stable suites are marked repository Latest because they include the CLI. If the tag already exists, it must point at the verified commit.
 
-The target repository is `nones-tools/agentflow`. A local artifact verification does not exercise GitHub OIDC, create a tag or upload a release.
+Earlier per-package releases and tags (`agentflow-core-v0.1.0`, for example) are preserved. The suite tag is additive; do not move or delete historical tags or releases.
+
+A local artifact verification does not exercise GitHub OIDC, create a tag or upload a release.

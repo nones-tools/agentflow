@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-strategy-agent",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Single-agent AgentFlow strategy and agent builder",
   "type": "module",
   "main": "./src/index.ts",
@@ -35,7 +35,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@nones/agentflow-core": "workspace:^"
+    "@nones/agentflow-core": "workspace:*"
   },
   "bugs": {
     "url": "https://github.com/nones-tools/agentflow/issues"

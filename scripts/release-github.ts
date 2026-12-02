@@ -1,4 +1,5 @@
 const scope = "@nones/";
+export const suiteName = "agentflow";
 const versionPattern =
   /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 
@@ -14,39 +15,33 @@ function releaseVersion(version: string) {
   return version.split("+")[0] ?? version;
 }
 
-/** Independent tag per workspace, e.g. `agentflow-core-v0.1.0`. */
-export function releaseTag(name: string, version: string) {
-  return `${tagStem(name)}-v${releaseVersion(version)}`;
+/** One suite tag for the whole lockstep set, e.g. `agentflow-v0.6.0`. */
+export function releaseTag(version: string) {
+  return `${suiteName}-v${releaseVersion(version)}`;
 }
 
-/** Tarball asset name in the form npm publishes, e.g. `nones-agentflow-core-0.1.0.tgz`. */
+/** Tarball asset name in the form npm publishes, e.g. `nones-agentflow-core-0.6.0.tgz`. */
 export function releaseAssetName(name: string, version: string) {
   return `${name.slice(1).replace("/", "-")}-${releaseVersion(version)}.tgz`;
 }
 
 /**
- * GitHub release flags: prereleases are explicitly marked, stable non-CLI
- * packages must not take the repository Latest badge, and stable CLI releases
- * are the only ones that may become Latest.
+ * GitHub release flags: prereleases are explicitly marked, and the stable
+ * suite release carries the repository Latest badge because it includes the CLI.
  */
-export function githubReleaseFlags(name: string, version: string) {
-  const stem = tagStem(name);
+export function githubReleaseFlags(version: string) {
   if (releaseVersion(version).includes("-")) return ["--prerelease"];
-  return stem === "agentflow" ? ["--latest=true"] : ["--latest=false"];
+  return ["--latest=true"];
 }
 
 /**
- * Highest release tag below `currentTag` for the same package. Tags from other
- * packages, older tag schemes and invalid versions are ignored.
+ * Highest suite tag below `currentTag`. Older per-package tags and invalid
+ * versions are ignored, so `agentflow-v0.6.0` follows `agentflow-v0.5.0`.
  */
-export function previousReleaseTag(
-  tags: string[],
-  name: string,
-  currentTag: string,
-) {
-  const prefix = `${tagStem(name)}-v`;
+export function previousReleaseTag(tags: string[], currentTag: string) {
+  const prefix = `${suiteName}-v`;
   if (!currentTag.startsWith(prefix))
-    throw new Error(`Release tag is outside package ${name}: ${currentTag}`);
+    throw new Error(`Release tag is outside the suite: ${currentTag}`);
   const currentVersion = currentTag.slice(prefix.length);
   let previous: { tag: string; version: string } | undefined;
 

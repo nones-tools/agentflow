@@ -1,52 +1,107 @@
 import { expect, test } from "bun:test";
-import { bun, readWorkspace } from "./packages";
+import {
+  bun,
+  packageNames,
+  publishedRange,
+  readWorkspace,
+  releaseOrder,
+} from "./packages";
 import { scratch } from "./packed-consumer";
 
 const root = Bun.fileURLToPath(new URL("../", import.meta.url));
-const name = "@nones/agentflow-core";
 const commit = "a".repeat(40);
 
-test("prepares one workspace tarball and validates its recorded digest and identity", async () => {
-  await scratch("agentflow-release-test", async (out) => {
-    const args = ["--package", name, "--commit", commit, "--out", out];
-    await bun(["scripts/release.ts", "prepare", ...args], root);
-    expect((await Array.fromAsync(new Bun.Glob("*").scan(out))).sort()).toEqual(
-      ["package.tgz", "release.json"],
-    );
+test("prepares, checksums and verifies one lockstep release for every workspace", async () => {
+  const { manifest } = await readWorkspace("@nones/agentflow-core");
+  const version = manifest.version;
 
-    const manifest = (await readWorkspace(name)).manifest;
+  await scratch("agentflow-release-test", async (out) => {
+    const args = ["--commit", commit, "--version", version, "--out", out];
+    await bun(["scripts/release.ts", "prepare", ...args], root);
+
+    const files = (await Array.fromAsync(new Bun.Glob("*").scan(out))).sort();
     const record = await Bun.file(`${out}/release.json`).json();
+    const assets = record.packages.map(({ asset }: { asset: string }) => asset);
+    expect(files).toEqual(["checksums.txt", "release.json", ...assets].sort());
     expect(record).toMatchObject({
-      name,
-      version: manifest.version,
+      suite: "agentflow",
+      version,
       commit,
-      tag: `agentflow-core-v${manifest.version.split("+")[0]}`,
-      asset: `nones-agentflow-core-${manifest.version.split("+")[0]}.tgz`,
+      tag: `agentflow-v${version.split("+")[0]}`,
     });
-    const verify = ["scripts/release.ts", "verify-artifact", ...args];
-    const tag = manifest.version.split("+")[0].includes("-")
-      ? "next"
-      : "latest";
+    expect(record.sha256).toMatch(/^[0-9a-f]{64}$/u);
+    expect(record.packages).toHaveLength(packageNames.length);
+    expect(record.packages.map(({ name }: { name: string }) => name)).toEqual(
+      await releaseOrder(),
+    );
+    expect(record.packages[0].name).toBe("@nones/agentflow-core");
+    expect(record.packages.at(-1)?.name).toBe("@nones/agentflow");
+    expect(new Set(assets).size).toBe(packageNames.length);
+    expect(
+      record.packages.every(
+        ({ version: entry }: { version: string }) => entry === version,
+      ),
+    ).toBe(true);
+    expect(
+      record.packages.every(({ sha256 }: { sha256: string }) =>
+        /^[0-9a-f]{64}$/u.test(sha256),
+      ),
+    ).toBe(true);
+
+    const checksums = await Bun.file(`${out}/checksums.txt`).text();
+    expect(checksums.trimEnd().split("\n")).toHaveLength(packageNames.length);
+    for (const { asset, sha256 } of record.packages)
+      expect(checksums).toContain(`${sha256}  ${asset}\n`);
+
+    const verify = [
+      "scripts/release.ts",
+      "verify-artifact",
+      "--commit",
+      commit,
+      "--out",
+      out,
+    ];
+    const tag = version.split("+")[0].includes("-") ? "next" : "latest";
     expect(
       (await bun([...verify, "--sha256", record.sha256], root)).trim(),
     ).toBe(tag);
     await expect(
       bun([...verify, "--sha256", "0".repeat(64)], root),
-    ).rejects.toThrow("identity or SHA-256");
+    ).rejects.toThrow("does not match the prepared artifact");
+    await expect(
+      bun(["scripts/release.ts", "prepare", ...args], root),
+    ).rejects.toThrow("output already exists");
+  });
+}, 180_000);
+
+test("rejects a candidate whose lockstep version differs from the request", async () => {
+  const { manifest } = await readWorkspace("@nones/agentflow-core");
+  const wrong = manifest.version === "0.0.0" ? "0.0.1" : "0.0.0";
+  await scratch("agentflow-release-guard", async (out) => {
     await expect(
       bun(
         [
           "scripts/release.ts",
-          "github-release",
-          ...args,
-          "--sha256",
-          "0".repeat(64),
+          "prepare",
+          "--commit",
+          commit,
+          "--version",
+          wrong,
+          "--out",
+          out,
         ],
         root,
       ),
-    ).rejects.toThrow("identity or SHA-256");
+    ).rejects.toThrow(`does not match expected ${wrong}`);
   });
-}, 10_000);
+}, 20_000);
+
+test("maps workspace pins to the ranges Bun publishes", () => {
+  expect(publishedRange("workspace:*", "0.6.0")).toBe("0.6.0");
+  expect(publishedRange("workspace:^", "0.6.0")).toBe("^0.6.0");
+  expect(publishedRange("workspace:~", "0.6.0")).toBe("~0.6.0");
+  expect(publishedRange("^1.2.3", "0.6.0")).toBe("^1.2.3");
+});
 
 test("rejects a package outside the release allowlist", async () => {
   await expect(

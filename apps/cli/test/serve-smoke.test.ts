@@ -3,6 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@nones/agentflow-core";
+import type {
+  AgentSpec,
+  ProviderAdapter,
+  RunPlan,
+  Strategy,
+} from "@nones/agentflow-core";
 import { startServer } from "../src/compose";
 import type { CliConfig } from "../src/config";
 
@@ -24,16 +30,29 @@ describe("serve composition regression", () => {
       defaultProfile: "local",
       profiles: {
         local: {
-          adapter: "opencode",
-          endpoint: "http://127.0.0.1:9",
-          auth: {
-            type: "header",
-            name: "Authorization",
-            ref: "env:AGENTFLOW_SMOKE_AUTH",
-          },
+          adapter: "fixture",
           quotaGroup: "smoke",
           maxConcurrent: 1,
         },
+      },
+    };
+    const provider: ProviderAdapter = {
+      id: "fixture",
+      open: async () => "fixture-session",
+      turn: async () => ({ status: "succeeded", text: "ok" }),
+      send: async () => ({ receipt: "fixture-receipt" }),
+      cancel: async () => undefined,
+      doctor: async () => ({ ok: true }),
+    };
+    const agentStrategy: Strategy = {
+      id: "agent",
+      compile(input): RunPlan {
+        const request = input as { agent?: unknown };
+        if (!request || request.agent === undefined)
+          throw new Error("agent input must include an agent");
+        return {
+          waves: [{ id: "smoke-wave", agents: [request.agent as AgentSpec] }],
+        };
       },
     };
 
@@ -43,10 +62,11 @@ describe("serve composition regression", () => {
       env: {
         HOME: root,
         XDG_STATE_HOME: root,
-        AGENTFLOW_SMOKE_AUTH: "Basic dGVzdDp0ZXN0",
       },
       stateDir,
       socketPath,
+      providers: [provider],
+      strategies: [agentStrategy],
     });
 
     const client = createClient({ socketPath: handle.socketPath });
