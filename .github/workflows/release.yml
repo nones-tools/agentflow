@@ -1,10 +1,12 @@
 name: release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       npm:
-        description: npm action for all eight workspaces (stage needs maintainer approval)
+        description: npm action for all eight workspaces (automatic releases publish)
         required: true
         default: none
         type: choice
@@ -18,21 +20,51 @@ on:
         default: false
         type: boolean
       version:
-        description: Expected lockstep version shared by every workspace
-        required: true
-        default: "0.6.0"
+        description: Expected lockstep version (empty uses the checked-out version)
+        required: false
+        default: ""
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
+  plan:
+    name: decide whether this push releases
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'nones-tools/agentflow'
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      npm: ${{ steps.plan.outputs.npm }}
+      github_release: ${{ steps.plan.outputs.github_release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Compare the pushed lockstep version
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          SHA: ${{ github.sha }}
+          DISPATCH_NPM: ${{ inputs.npm }}
+          DISPATCH_GITHUB_RELEASE: ${{ inputs.github_release }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: bun scripts/release-plan.ts >> "$GITHUB_OUTPUT"
+
   prepare:
     name: verify and pack the lockstep set
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     outputs:
       sha256: ${{ steps.pack.outputs.sha256 }}
@@ -40,9 +72,9 @@ jobs:
       tag: ${{ steps.pack.outputs.tag }}
     steps:
       - name: Validate requested release
-        if: inputs.npm != 'none' || inputs.github_release
+        if: needs.plan.outputs.npm != 'none' || needs.plan.outputs.github_release == 'true'
         env:
-          NPM_ACTION: ${{ inputs.npm }}
+          NPM_ACTION: ${{ needs.plan.outputs.npm }}
           TRUSTED_PUBLISHER_ENABLED: ${{ vars.NPM_TRUSTED_PUBLISHER_ENABLED }}
         run: |
           if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main ]]; then
@@ -65,7 +97,7 @@ jobs:
       - name: Pack and smoke-test the exact candidate
         id: pack
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           out="$RUNNER_TEMP/agentflow-release"
@@ -85,8 +117,17 @@ jobs:
 
   npm:
     name: publish or stage all eight workspaces on npm (OIDC)
-    needs: prepare
-    if: inputs.npm != 'none' && github.repository == 'nones-tools/agentflow' && github.ref == 'refs/heads/main' && vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
+    needs: [plan, prepare]
+    if: >-
+      needs.plan.outputs.release == 'true' &&
+      needs.plan.outputs.npm != 'none' &&
+      github.repository == 'nones-tools/agentflow' &&
+      github.ref == 'refs/heads/main' &&
+      vars.NPM_TRUSTED_PUBLISHER_ENABLED == '1'
+    concurrency:
+      group: release-npm
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -111,7 +152,7 @@ jobs:
       - name: Verify the batch, then publish or stage dependency-first
         shell: bash
         env:
-          NPM_ACTION: ${{ inputs.npm }}
+          NPM_ACTION: ${{ needs.plan.outputs.npm }}
           RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
         run: |
           set -o pipefail
@@ -122,14 +163,19 @@ jobs:
 
   github-release:
     name: attach all eight archives to the suite release
-    needs: [prepare, npm]
+    needs: [plan, prepare, npm]
     if: >-
       always() &&
+      needs.plan.outputs.release == 'true' &&
       needs.prepare.result == 'success' &&
-      inputs.github_release &&
-      (inputs.npm == 'none' || needs.npm.result == 'success') &&
+      needs.plan.outputs.github_release == 'true' &&
+      (needs.plan.outputs.npm == 'none' || needs.npm.result == 'success') &&
       github.repository == 'nones-tools/agentflow' &&
       github.ref == 'refs/heads/main'
+    concurrency:
+      group: release-github-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: write

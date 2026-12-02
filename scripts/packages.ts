@@ -6,7 +6,8 @@ import { syncSkillTree } from "../apps/cli/src/skills/sync";
 export const npmRegistry = "https://registry.npmjs.org/";
 export const cliPackage = "@nones/agentflow";
 
-const workspaces = new Map([
+/** Published workspace directories, keyed by package name in release order. */
+export const workspaceDirectories = new Map([
   ["@nones/agentflow-core", "apps/core"],
   ["@nones/agentflow-opencode", "providers/opencode"],
   ["@nones/agentflow-codex", "providers/codex"],
@@ -16,6 +17,7 @@ const workspaces = new Map([
   ["@nones/agentflow-strategy-goal", "strategy/goal"],
   [cliPackage, "apps/cli"],
 ]);
+const workspaces = workspaceDirectories;
 
 const root = new URL("../", import.meta.url);
 export const packageNames = [...workspaces.keys()];
