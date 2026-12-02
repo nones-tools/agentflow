@@ -16,7 +16,13 @@ test("prepares one workspace tarball and validates its recorded digest and ident
 
     const manifest = (await readWorkspace(name)).manifest;
     const record = await Bun.file(`${out}/release.json`).json();
-    expect(record).toMatchObject({ name, version: manifest.version, commit });
+    expect(record).toMatchObject({
+      name,
+      version: manifest.version,
+      commit,
+      tag: `agentflow-core-v${manifest.version.split("+")[0]}`,
+      asset: `nones-agentflow-core-${manifest.version.split("+")[0]}.tgz`,
+    });
     const verify = ["scripts/release.ts", "verify-artifact", ...args];
     const tag = manifest.version.split("+")[0].includes("-")
       ? "next"
@@ -26,6 +32,18 @@ test("prepares one workspace tarball and validates its recorded digest and ident
     ).toBe(tag);
     await expect(
       bun([...verify, "--sha256", "0".repeat(64)], root),
+    ).rejects.toThrow("identity or SHA-256");
+    await expect(
+      bun(
+        [
+          "scripts/release.ts",
+          "github-release",
+          ...args,
+          "--sha256",
+          "0".repeat(64),
+        ],
+        root,
+      ),
     ).rejects.toThrow("identity or SHA-256");
   });
 }, 10_000);

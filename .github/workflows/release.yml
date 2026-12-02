@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: Workspace package to verify and optionally publish
+        description: Workspace package to verify and optionally release
         required: true
         default: "@nones/agentflow"
         type: choice
@@ -17,7 +17,12 @@ on:
           - "@nones/agentflow-strategy-workflow"
           - "@nones/agentflow-strategy-goal"
       publish:
-        description: Publish to npm using the Trusted Publisher
+        description: Publish to npm using the Trusted Publisher, then create the GitHub release if npm succeeds
+        required: true
+        default: false
+        type: boolean
+      github_release:
+        description: Create or update only the GitHub release (no npm publication)
         required: true
         default: false
         type: boolean
@@ -39,13 +44,18 @@ jobs:
     outputs:
       sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
-      - name: Validate requested publication
-        if: inputs.publish
+      - name: Validate requested release
+        if: inputs.publish || inputs.github_release
         env:
+          PUBLISH: ${{ inputs.publish }}
           TRUSTED_PUBLISHER_ENABLED: ${{ vars.NPM_TRUSTED_PUBLISHER_ENABLED }}
         run: |
-          if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main || "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
-            echo 'Publication requires nones-tools/agentflow main and NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
+          if [[ "$GITHUB_REPOSITORY" != nones-tools/agentflow || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Release requires nones-tools/agentflow main.' >&2
+            exit 1
+          fi
+          if [[ "$PUBLISH" == "true" && "$TRUSTED_PUBLISHER_ENABLED" != 1 ]]; then
+            echo 'npm publication requires NPM_TRUSTED_PUBLISHER_ENABLED=1.' >&2
             exit 1
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -107,3 +117,41 @@ jobs:
           out="$RUNNER_TEMP/agentflow-release"
           tag="$(bun scripts/release.ts verify-artifact --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256" --check-registry true)"
           npm publish "$out/package.tgz" --registry=https://registry.npmjs.org/ --access public --tag "$tag" --provenance --ignore-scripts
+
+  github-release:
+    name: attach the verified package to a GitHub release
+    needs: [prepare, npm]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (
+        (inputs.publish && needs.npm.result == 'success') ||
+        (inputs.github_release && !inputs.publish)
+      ) &&
+      github.repository == 'nones-tools/agentflow' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agentflow-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/agentflow-release
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA256: ${{ needs.prepare.outputs.sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$RELEASE_SHA256"
+          out="$RUNNER_TEMP/agentflow-release"
+          bun scripts/release.ts github-release --package "$RELEASE_PACKAGE" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256"
