@@ -56,6 +56,57 @@ export interface RunRequest {
   strategy: string;
   input: unknown;
   profile?: string;
+  /** Optional mutable display name persisted with the run. Names may repeat. */
+  name?: string;
+  /** Canonical project directory; a project ID is derived from it. */
+  projectDir?: string;
+  /** Canonical project identity; defaults to the project directory's ID. */
+  projectId?: string;
+}
+
+/** Operator receipt: a durable record of one applied lifecycle change. */
+export interface OperationReceipt {
+  id: string;
+  runId: string;
+  kind: string;
+  actor: string;
+  reason?: string;
+  at: number;
+  oldValue?: unknown;
+  newValue?: unknown;
+  duplicate: boolean;
+  [key: string]: unknown;
+}
+
+/** Stable receipt options shared by every lifecycle operator. */
+export interface OperatorOptions {
+  actionId?: string;
+  actor?: string;
+  reason?: string;
+}
+
+/** Amendment payload as the core client's `amendRun(id, amendment)` takes it. */
+export interface AmendInput {
+  input: unknown;
+  strategy?: string;
+  newRunId?: string;
+  apply?: boolean;
+}
+
+/** Bounded drain report shared by `shutdown`, `restart` and SIGINT/SIGTERM. */
+export interface DrainReport {
+  id: string;
+  /** `complete` or `timeout` from core; `drained`/`grace_timeout` tolerated. */
+  outcome: string;
+  graceMs: number;
+  startedAt: number;
+  finishedAt: number;
+  scope: string;
+  runIds: string[];
+  settled: number;
+  interrupted: number;
+  closed: boolean;
+  [key: string]: unknown;
 }
 
 export interface AgentFlowEvent {
@@ -119,6 +170,24 @@ export interface ClientLike {
   ): Promise<unknown>;
   limits(): Promise<unknown>;
   output(id: string, artifactId: string): Promise<unknown>;
+  /** Lifecycle operators; a daemon without them answers a capability error. */
+  pauseRun?(id: string, options?: OperatorOptions): Promise<unknown>;
+  continueRun?(id: string, options?: OperatorOptions): Promise<unknown>;
+  limitRun?(
+    id: string,
+    maxConcurrent: number,
+    options?: OperatorOptions,
+  ): Promise<unknown>;
+  retryRun?(
+    id: string,
+    options?: OperatorOptions & { steps?: string[] },
+  ): Promise<unknown>;
+  amendRun?(id: string, amendment: AmendInput): Promise<unknown>;
+  /** Bounded graceful drain; read-only reads stay available inside grace. */
+  drain?(options?: { graceMs?: number }): Promise<unknown>;
+  /** Daemon inspection surface; absent until the read API lands. */
+  inspect?(args: Record<string, unknown>): Promise<unknown>;
+  logs?(args: Record<string, unknown>): Promise<unknown>;
   close?(): Promise<void> | void;
 }
 
@@ -167,6 +236,26 @@ export interface FlowFacade {
   events(runId: string, options?: EventsOptions): Promise<AgentFlowEvent[]>;
   runs(): Promise<unknown>;
   limits(): Promise<unknown>;
+  /** Lifecycle operators, mirroring the core client surface. */
+  pause(runId: string, options?: OperatorOptions): Promise<unknown>;
+  continue(runId: string, options?: OperatorOptions): Promise<unknown>;
+  limit(
+    runId: string,
+    maxConcurrent: number,
+    options?: OperatorOptions,
+  ): Promise<unknown>;
+  retry(runId: string, options?: OperatorOptions): Promise<unknown>;
+  amend(
+    runId: string,
+    input: {
+      plan?: unknown;
+      json?: unknown;
+      apply?: boolean;
+      newRunId?: string;
+    },
+  ): Promise<unknown>;
+  /** Bounded graceful drain of the connected daemon. */
+  drain(options?: { graceMs?: number }): Promise<unknown>;
 }
 
 export interface LoadedScript {

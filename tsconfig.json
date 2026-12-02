@@ -17,6 +17,7 @@
       "@nones/agentflow/server": ["./apps/cli/src/compose.ts"],
       "@nones/agentflow-core": ["./apps/core/src/index.ts"],
       "@nones/agentflow-core/types": ["./apps/core/src/types.ts"],
+      "@nones/agentflow-codex": ["./providers/codex/src/index.ts"],
       "@nones/agentflow-opencode": ["./providers/opencode/src/index.ts"],
       "@nones/agentflow-strategy-agent": ["./strategy/agent/src/index.ts"],
       "@nones/agentflow-strategy-workflow": [

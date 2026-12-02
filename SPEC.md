@@ -1,6 +1,9 @@
 # AgentFlow v0.1
 
-Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, an OpenCode adapter, local Beads and declared outputs. The local checkout is `~/projects/utils/agentflow`. The declared GitHub target is `nones-tools/agentflow`; it does not resolve with the current credentials, so this work performs no remote operation. The npm scope is `@nones`; no version has been published yet.
+The next workflow operations contracts are in
+[docs/specs/workflow-operations](docs/specs/workflow-operations/README.md).
+
+Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, an OpenCode adapter, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
 
 ## Structure
 
@@ -17,7 +20,7 @@ Packages are Bun workspaces written in TypeScript. `@nones/agentflow` provides t
 
 Each workspace is a separate npm package with its own version and can be released independently. Do not introduce a root lockstep version, coordinated tag or all-package publish. A release run validates, packs and install-smoke-tests exactly one workspace. The split verify/release workflow shape follows `nones-tools/nones-mcp`, adapted to per-package releases.
 
-Development and local verification use Bun after `bun install --frozen-lockfile`. Install consumers from npm only after the initial publication. Release automation, exact dry-run commands and per-package workflow inputs are documented in `docs/release.md`; until `scripts/` and `.github/workflows/` land, those steps are pending and must not be improvised. npm Trusted Publisher bindings are owner-side package settings; a new package may require one authorized manual bootstrap publication of a verified tarball before binding. No publication is part of this work.
+Development and local verification use Bun after `bun install --frozen-lockfile`. Consumers install published packages from npm. See [the release guide](docs/release.md) for automation, exact dry-run commands, and per-package workflow inputs. npm Trusted Publisher bindings are owner-side package settings. A new package may require an authorized manual bootstrap publication of a verified tarball before binding.
 
 ## Runtime invariants
 

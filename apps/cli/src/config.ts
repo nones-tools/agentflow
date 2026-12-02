@@ -1,8 +1,47 @@
+import type {
+  AgentFlowModule,
+  PlanHandler,
+  ProviderAdapter,
+  Strategy,
+} from "@nones/agentflow-core";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  configValueFromModule,
+  configTrustPath,
+  discoverConfig,
+  fitsSocketPath,
+  loadTrustedConfigModule,
+  mergeConfigLayers,
+  persistedTrustChecks,
+  previewConfigPaths,
+  readConfigText,
+  resolveAgentflowHome,
+  shortComplementaryDirectory,
+  shortSocketDirectory,
+  trustProjectConfig as trustProjectConfigImpl,
+  type ConfigDiscoveryPlan,
+  type ConfigSource,
+  type ConfigTrustCheck as TrustCheck,
+  type ProjectConfigTrustOptions,
+  type ProjectConfigTrustResult,
+} from "./config-discovery";
 import { ConfigError } from "./errors";
-import { readUtf8 } from "./text";
 import type { Profile } from "./types";
+
+export type {
+  ConfigDiscoveryPlan,
+  ConfigSource,
+  ConfigTrustCheck,
+  ConfigTrustState,
+  ProjectConfigTrustOptions,
+  ProjectConfigTrustResult,
+} from "./config-discovery";
+export {
+  discoverConfig,
+  previewConfigPaths,
+  resolveAgentflowHome,
+} from "./config-discovery";
 
 export type Env = Record<string, string | undefined>;
 
@@ -14,6 +53,8 @@ export interface EnvReference {
 export type StringReference = string | EnvReference;
 
 export interface ConfigProfile {
+  skillDirectories?: string[];
+  contextFiles?: string[];
   adapter: string;
   endpoint?: StringReference;
   /**
@@ -38,6 +79,13 @@ export interface ServerConfig {
 }
 
 export interface CliConfig {
+  providers?: ProviderAdapter[];
+  strategies?: Strategy[];
+  modules?: AgentFlowModule[];
+  handlers?: PlanHandler[];
+  moduleCallLimit?: number;
+  skillDirectories?: string[];
+  contextFiles?: string[];
   profiles: Record<string, ConfigProfile>;
   defaultProfile?: StringReference;
   stateDir?: StringReference;
@@ -49,12 +97,38 @@ export interface CliConfig {
 export interface LoadedConfig {
   config: CliConfig;
   path?: string;
+  /** Every file that contributed, weakest first. Absent when none did. */
+  sources?: ConfigSource[];
+}
+
+export interface ConfigDiscovery {
+  plan: ConfigDiscoveryPlan;
+  config: CliConfig;
+  /** Highest-precedence contributor; equals the 0.1.1 `path` value. */
+  path?: string;
 }
 
 export interface LoadConfigOptions {
   cwd?: string;
   env?: Env;
   explicitPath?: string;
+}
+
+/**
+ * Extended loader options. Kept separate from `LoadConfigOptions` so existing
+ * `typeof loadConfig` injections and compose.ts calls stay unchanged.
+ */
+export interface LoadConfigDiscoveryOptions extends LoadConfigOptions {
+  /** `--config` value; overrides `explicitPath` and `AGENTFLOW_CONFIG`. */
+  configFlag?: string;
+  /** Trust grants for auto-discovered executable configs. */
+  trust?: TrustCheck[];
+  /**
+   * Persisted grant store to consult (defaults to
+   * `<agentflow home>/config/trust.json`). `false` skips it. Ignored when
+   * `trust` is supplied explicitly.
+   */
+  trustStore?: string | false;
 }
 
 export interface ResolveDefaultProfileOptions {
@@ -80,37 +154,116 @@ export interface ProfileSummary {
   default: boolean;
 }
 
-const CONFIG_FILENAMES = ["agentflow.config.json", "agentflow.json"];
-
 export async function loadConfig(
-  options: LoadConfigOptions = {},
+  options: LoadConfigDiscoveryOptions = {},
 ): Promise<LoadedConfig> {
+  const { loaded } = await loadConfigWithDiscovery(options);
+  return loaded;
+}
+
+/**
+ * Full discovery result, including the precedence plan and every source. JSON
+ * is read as data; TS/JS executes only when discovery marked it trusted.
+ * Callers that need this richer shape opt in explicitly.
+ */
+export async function loadConfigWithDiscovery(
+  options: LoadConfigDiscoveryOptions = {},
+): Promise<{ loaded: LoadedConfig; discovery: ConfigDiscovery }> {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? Bun.env;
-  const explicit = options.explicitPath ?? env.AGENTFLOW_CONFIG;
-  const path = await findConfigPath({ cwd, env, explicitPath: explicit });
-  if (!path) return { config: { profiles: {} } };
+  // `--config` wins; `explicitPath` then falls back to AGENTFLOW_CONFIG so the
+  // 0.1.1 contract (explicit option or env) is preserved.
+  const configFlag = options.configFlag;
+  const configEnv =
+    configFlag !== undefined && configFlag.length > 0
+      ? undefined
+      : (options.explicitPath ?? env.AGENTFLOW_CONFIG);
 
-  let text: string;
-  try {
-    text = await readUtf8(Bun.file(path));
-  } catch (error) {
-    throw new ConfigError(
-      `cannot read config ${path}: ${errorMessage(error)}`,
-      "pass --config with a readable JSON file",
-    );
+  const plan = await discoverConfig({
+    cwd,
+    env,
+    ...(configFlag !== undefined ? { configFlag } : {}),
+    ...(configEnv !== undefined ? { configEnv } : {}),
+    ...(options.trust !== undefined
+      ? { trust: options.trust }
+      : options.trustStore === false
+        ? {}
+        : { trust: await persistedTrustChecks(trustStorePath(options, env)) }),
+  });
+
+  const layers: { source?: ConfigSource; value: Record<string, unknown> }[] =
+    [];
+  for (const source of plan.sources) {
+    layers.push({ source, value: await readSourceValue(source) });
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
+  const merged = mergeConfigLayers(layers);
+  const config = validateConfig(merged, describeSources(plan));
+  const loaded: LoadedConfig = { config };
+  if (plan.effective) loaded.path = plan.effective.path;
+  if (plan.sources.length > 0) loaded.sources = [...plan.sources];
+  return {
+    loaded,
+    discovery: { plan, config, ...(loaded.path ? { path: loaded.path } : {}) },
+  };
+}
+
+function trustStorePath(options: LoadConfigDiscoveryOptions, env: Env): string {
+  return typeof options.trustStore === "string"
+    ? options.trustStore
+    : configTrustPath(env);
+}
+
+async function readSourceValue(
+  source: ConfigSource,
+): Promise<Record<string, unknown>> {
+  if (source.loader === "json") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readConfigText(source.path));
+    } catch (error) {
+      if (error instanceof ConfigError) throw error;
+      throw new ConfigError(
+        `invalid JSON in config ${source.path}: ${errorMessage(error)}`,
+      );
+    }
+    const data = plainObject(parsed, source.path);
+    for (const key of ["providers", "strategies", "modules", "handlers"]) {
+      if (data[key] !== undefined)
+        throw new ConfigError(
+          `config ${source.path}: ${key} requires a trusted TS/JS config`,
+        );
+    }
+    return data;
+  }
+
+  if (source.trust === "refused") {
     throw new ConfigError(
-      `invalid JSON in config ${path}: ${errorMessage(error)}`,
+      `refusing to execute untrusted config ${source.path}`,
+      source.reason ?? "run `agentflow config trust` for this exact file",
     );
   }
-  const config = validateConfig(parsed, path);
-  return { config, path };
+  // Discovery has already resolved trust: explicit selections are trusted, and
+  // auto-discovered modules only when a grant matched their current hash. The
+  // loader re-checks grants itself when present.
+  const mod = await loadTrustedConfigModule({
+    source,
+    trust: [],
+    allowUntrustedModules: source.trust === "trusted",
+  });
+  return plainObject(configValueFromModule(mod, source.path), source.path);
+}
+
+function plainObject(value: unknown, source: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`config ${source} must be a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function describeSources(plan: ConfigDiscoveryPlan): string {
+  if (plan.sources.length === 0) return "<config>";
+  return plan.sources.map((source) => source.path).join(" + ");
 }
 
 export async function findConfigPath(options: {
@@ -118,27 +271,73 @@ export async function findConfigPath(options: {
   env?: Env;
   explicitPath?: string;
 }): Promise<string | undefined> {
-  const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? Bun.env;
-  const explicit = options.explicitPath;
-  if (explicit !== undefined && explicit.length > 0) {
-    const resolved = resolvePath(explicit, cwd, env);
-    if (!(await isFile(resolved))) {
-      throw new ConfigError(`config file not found: ${resolved}`);
+  // Path-only: discovery never evaluates config files.
+  const plan = await previewConfigPaths({
+    cwd: options.cwd ?? process.cwd(),
+    env: options.env ?? Bun.env,
+    ...(options.explicitPath !== undefined
+      ? { configEnv: options.explicitPath }
+      : {}),
+  });
+  return plan.effective?.path;
+}
+
+export function defineConfig(config: CliConfig): CliConfig {
+  return config;
+}
+
+function checkPathLists(record: Record<string, unknown>, source: string): void {
+  for (const key of ["skillDirectories", "contextFiles"]) {
+    const value = record[key];
+    if (
+      value !== undefined &&
+      (!Array.isArray(value) ||
+        value.some((entry) => typeof entry !== "string" || entry.trim() === ""))
+    ) {
+      throw new ConfigError(`config ${source}: ${key} must contain paths`);
     }
-    return resolved;
   }
+}
 
-  for (const filename of CONFIG_FILENAMES) {
-    const candidate = resolve(cwd, filename);
-    if (await isFile(candidate)) return candidate;
+function checkExtensions(
+  config: Record<string, unknown>,
+  source: string,
+): void {
+  const methods = {
+    providers: ["open", "turn", "send", "cancel", "doctor"],
+    strategies: ["compile"],
+    modules: [],
+    handlers: ["run"],
+  } as const;
+  for (const [kind, required] of Object.entries(methods)) {
+    const entries = config[kind];
+    if (entries === undefined) continue;
+    if (!Array.isArray(entries))
+      throw new ConfigError(`config ${source}: ${kind} must be an array`);
+    for (const entry of entries) {
+      if (
+        entry === null ||
+        typeof entry !== "object" ||
+        required.some((name) => typeof entry[name] !== "function")
+      ) {
+        throw new ConfigError(`config ${source}: invalid ${kind} instance`);
+      }
+      const id = kind === "handlers" ? entry.name : entry.id;
+      if (typeof id !== "string" || id.trim() === "")
+        throw new ConfigError(
+          `config ${source}: missing identity for ${kind} instance`,
+        );
+    }
   }
-
-  const xdg = env.XDG_CONFIG_HOME;
-  const base = xdg && xdg.length > 0 ? xdg : join(home(env), ".config");
-  const candidate = resolve(base, "agentflow", "config.json");
-  if (await isFile(candidate)) return candidate;
-  return undefined;
+  if (
+    config.moduleCallLimit !== undefined &&
+    (!Number.isSafeInteger(config.moduleCallLimit) ||
+      Number(config.moduleCallLimit) < 1)
+  ) {
+    throw new ConfigError(
+      `config ${source}: moduleCallLimit must be a positive integer`,
+    );
+  }
 }
 
 export function validateConfig(value: unknown, source = "<config>"): CliConfig {
@@ -146,6 +345,8 @@ export function validateConfig(value: unknown, source = "<config>"): CliConfig {
     throw new ConfigError(`config ${source} must be a JSON object`);
   }
   const input = value as Record<string, unknown>;
+  checkPathLists(input, source);
+  checkExtensions(input, source);
   const rawProfiles = input.profiles ?? {};
   if (
     !rawProfiles ||
@@ -345,9 +546,8 @@ export function resolveStateDir(
     resolveStringReference(config.stateDir, env);
   if (candidate !== undefined) return resolvePath(candidate, cwd, env);
 
-  const xdg = nonEmpty(env.XDG_STATE_HOME);
-  const base = xdg ?? join(home(env), ".local", "state");
-  return resolve(base, "agentflow");
+  // Default data root: the single global agentflow home, never XDG state.
+  return resolveAgentflowHome(env);
 }
 
 export function resolveSocketPath(
@@ -361,8 +561,44 @@ export function resolveSocketPath(
     nonEmpty(env.AGENTFLOW_SOCKET) ??
     resolveStringReference(config.server?.socket, env) ??
     resolveStringReference(config.socket, env);
-  if (candidate !== undefined) return resolvePath(candidate, cwd, env);
-  return join(resolveStateDir(config, { cwd, env }), "agentflow.sock");
+  if (candidate !== undefined) {
+    const path = resolvePath(candidate, cwd, env);
+    // Precedence, not the source, decides the check: a flag may name any
+    // socket, while an environment/socket option must stay usable.
+    if (!isExplicitSocketOption(options.flag, env)) {
+      assertShortSocketPath(path);
+    }
+    return path;
+  }
+  return defaultSocketPath(resolveStateDir(config, { cwd, env }), env);
+}
+
+/** True when the user explicitly chose a socket, bypassing the length guard. */
+function isExplicitSocketOption(flag: string | undefined, env: Env): boolean {
+  return flag !== undefined || nonEmpty(env.AGENTFLOW_SOCKET) !== undefined;
+}
+
+/**
+ * The default socket lives inside `<state>/runtime/`. When that path is too
+ * long for a Unix socket, fall back to a short directory under a temp root that
+ * is derived from the state root and uid and owned by this user only. An
+ * overlong fallback fails clearly and points at the explicit `--socket` flag.
+ */
+export function defaultSocketPath(
+  stateDir: string,
+  env: Env = Bun.env,
+): string {
+  const primary = join(resolve(stateDir), "runtime", "agentflow.sock");
+  if (fitsSocketPath(primary)) return primary;
+  const fallback = join(
+    shortSocketDirectory(resolve(stateDir), env),
+    "agentflow.sock",
+  );
+  if (fitsSocketPath(fallback)) return fallback;
+  throw new ConfigError(
+    `socket path is too long (${new TextEncoder().encode(fallback).length} bytes)`,
+    "pass --socket or AGENTFLOW_SOCKET with a shorter path",
+  );
 }
 
 export function assertShortSocketPath(path: string): void {
@@ -375,6 +611,23 @@ export function assertShortSocketPath(path: string): void {
   }
 }
 
+/**
+ * Authorize an executable project config (`agentflow config trust`). Persisted
+ * grants live in `<agentflow home>/config/trust.json` and re-apply on later
+ * runs; `explicit` authorizes only the current invocation.
+ */
+export async function trustProjectConfig(
+  path: string,
+  options: ProjectConfigTrustOptions & { env?: Env } = {},
+): Promise<ProjectConfigTrustResult> {
+  const { env, ...rest } = options;
+  const resolved = resolvePath(path, process.cwd(), env ?? Bun.env);
+  return trustProjectConfigImpl(resolved, {
+    ...rest,
+    grantsPath: rest.grantsPath ?? configTrustPath(env ?? Bun.env),
+  });
+}
+
 export function buildCoreProfiles(
   config: CliConfig,
   env: Env = Bun.env,
@@ -383,6 +636,13 @@ export function buildCoreProfiles(
   for (const id of Object.keys(config.profiles).sort()) {
     const raw = config.profiles[id] as ConfigProfile;
     const settings: Record<string, unknown> = { ...(raw.settings ?? {}) };
+    for (const key of ["skillDirectories", "contextFiles"] as const) {
+      const paths = raw[key] ?? settings[key] ?? config[key];
+      if (paths !== undefined) {
+        checkPathLists({ [key]: paths }, `profile ${id}`);
+        settings[key] = paths;
+      }
+    }
     const endpoint = resolveStringReference(raw.endpoint, env);
     if (endpoint !== undefined && settings.endpoint === undefined) {
       settings.endpoint = endpoint;
@@ -492,14 +752,6 @@ function isStringReference(value: unknown): value is StringReference {
     typeof raw.env === "string" &&
     (raw.fallback === undefined || typeof raw.fallback === "string")
   );
-}
-
-async function isFile(path: string): Promise<boolean> {
-  try {
-    return (await Bun.file(path).stat()).isFile();
-  } catch {
-    return false;
-  }
 }
 
 function errorMessage(error: unknown): string {

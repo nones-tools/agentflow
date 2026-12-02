@@ -1,9 +1,15 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { skillTreeDigest } from "../apps/cli/src/skills/package-source";
+import { syncSkillTree } from "../apps/cli/src/skills/sync";
+
 export const npmRegistry = "https://registry.npmjs.org/";
 export const cliPackage = "@nones/agentflow";
 
 const workspaces = new Map([
   ["@nones/agentflow-core", "apps/core"],
   ["@nones/agentflow-opencode", "providers/opencode"],
+  ["@nones/agentflow-codex", "providers/codex"],
   ["@nones/agentflow-beads", "modules/beads"],
   ["@nones/agentflow-strategy-agent", "strategy/agent"],
   ["@nones/agentflow-strategy-workflow", "strategy/workflow"],
@@ -175,6 +181,51 @@ export async function readArchive(
     }
   }
 
+  if (expected.name === cliPackage) {
+    auditSkillTree(
+      expected.name,
+      new Map([...entries.keys()].map((file) => [file, true] as const)),
+    );
+    const canonical = Bun.fileURLToPath(new URL("skills/", root));
+    const prefix = "package/src/skills/skills/";
+    const descriptor = await entries.get(`${prefix}descriptor.json`)?.json();
+    const source = {
+      package: expected.name,
+      version: expected.version,
+      digest: await skillTreeDigest(canonical),
+    };
+    const canonicalDescriptor = await Bun.file(
+      join(canonical, "descriptor.json"),
+    ).json();
+    if (!Bun.deepEquals(descriptor, { ...canonicalDescriptor, source })) {
+      throw new Error(
+        `${expected.name}: packed skill descriptor differs from the canonical tree`,
+      );
+    }
+    const expectedFiles = new Set([`${prefix}descriptor.json`]);
+    for await (const file of new Bun.Glob("**/*").scan({ cwd: canonical })) {
+      if (file === "descriptor.json") continue;
+      const packed = entries.get(`${prefix}${file}`);
+      const original = Bun.file(join(canonical, file));
+      if (
+        !packed ||
+        !Bun.deepEquals(await packed.bytes(), await original.bytes())
+      ) {
+        throw new Error(
+          `${expected.name}: packed skill file differs from source: ${file}`,
+        );
+      }
+      expectedFiles.add(`${prefix}${file}`);
+    }
+    for (const file of entries.keys()) {
+      if (file.startsWith(prefix) && !expectedFiles.has(file)) {
+        throw new Error(
+          `${expected.name}: unexpected file in packed skill tree: ${file}`,
+        );
+      }
+    }
+  }
+
   const workspaceDependencies = Object.keys(expected.dependencies ?? {}).sort();
   const packedDependencies = Object.keys(manifest.dependencies ?? {}).sort();
   if (
@@ -200,23 +251,116 @@ export async function readArchive(
   return { file, bytes, manifest, integrity: digest(bytes) };
 }
 
+/**
+ * The CLI package must ship the release-matched skill tree described by
+ * `skills/descriptor.json`: every listed skill with `SKILL.md`, and every
+ * other file of the canonical tree (references) at the same relative paths.
+ * Runs in the pack check and the packed-consumer smoke test.
+ */
+export function auditSkillTree(name: string, files: Map<string, true>): void {
+  const prefix = "package/src/skills/skills/";
+  const descriptorFile = `${prefix}descriptor.json`;
+  if (!files.has(descriptorFile)) {
+    throw new Error(
+      `${name}: missing packed skill descriptor ${descriptorFile}`,
+    );
+  }
+  const shipped = [...files.keys()].filter((file) => file.startsWith(prefix));
+  if (shipped.length <= 1) {
+    throw new Error(`${name}: packed skill tree is empty`);
+  }
+  for (const file of shipped) {
+    const relative = file.slice(prefix.length);
+    if (
+      relative.length === 0 ||
+      relative.split("/").some((part) => part === "" || part.startsWith("."))
+    ) {
+      throw new Error(`${name}: unexpected packed skill entry ${file}`);
+    }
+  }
+  const skills = [
+    ...new Set(
+      shipped
+        .map((file) => file.slice(prefix.length).split("/")[0])
+        .filter(
+          (skill) => skill !== "descriptor.json" && skill !== "README.md",
+        ),
+    ),
+  ].sort();
+  if (JSON.stringify(skills) !== JSON.stringify(CANONICAL_SKILLS)) {
+    throw new Error(
+      `${name}: packed skills ${skills.join(", ")} differ from ${CANONICAL_SKILLS.join(", ")}`,
+    );
+  }
+  for (const skill of skills) {
+    if (!files.has(`${prefix}${skill}/SKILL.md`)) {
+      throw new Error(`${name}: packed skill ${skill} has no SKILL.md`);
+    }
+  }
+  if (!files.has(`${prefix}opencode-workflows/references/authoring.md`)) {
+    throw new Error(`${name}: packed skills are missing their references`);
+  }
+}
+
+/** Skills every release must ship; matches `skills/descriptor.json`. */
+export const CANONICAL_SKILLS = [
+  "agentflow-beads",
+  "agentflow-modules",
+  "opencode-workflows",
+] as const;
+
 export async function pack(names: string[], destination: string) {
   const artifacts = new Map<string, PackedPackage>();
-  for (const [name, { directory, manifest }] of await dependencyClosure(
-    names,
-  )) {
+  const workspaces = await dependencyClosure(names);
+  for (const [name, { directory, manifest }] of workspaces) {
     const filename = `${name.slice(1).replace("/", "-")}-${manifest.version}.tgz`;
-    await bun(
-      [
-        "pm",
-        "pack",
-        "--ignore-scripts",
-        "--quiet",
-        "--destination",
-        destination,
-      ],
-      directory,
-    );
+    const packArgs = [
+      "pm",
+      "pack",
+      "--ignore-scripts",
+      "--quiet",
+      "--destination",
+      destination,
+    ];
+    if (name === cliPackage) {
+      const staging = await mkdtemp(join(destination, "cli-"));
+      try {
+        for (const file of ["README.md", "LICENSE"]) {
+          await Bun.write(join(staging, file), Bun.file(join(directory, file)));
+        }
+        for await (const file of new Bun.Glob("src/**/*").scan({
+          cwd: directory,
+        })) {
+          if (file.startsWith("src/skills/skills/")) continue;
+          await Bun.write(join(staging, file), Bun.file(join(directory, file)));
+        }
+        const dependencies = Object.fromEntries(
+          Object.entries(manifest.dependencies ?? {}).map(
+            ([dependency, range]) => {
+              const workspace = workspaces.get(dependency);
+              return [
+                dependency,
+                workspace ? `^${workspace.manifest.version}` : range,
+              ];
+            },
+          ),
+        );
+        await Bun.write(
+          join(staging, "package.json"),
+          JSON.stringify({ ...manifest, dependencies }),
+        );
+        await syncSkillTree({
+          canonicalRoot: Bun.fileURLToPath(new URL("skills/", root)),
+          packagedRoot: join(staging, "src", "skills", "skills"),
+          version: manifest.version,
+        });
+        await bun(packArgs, staging);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    } else {
+      await bun(packArgs, directory);
+    }
     artifacts.set(
       name,
       await readArchive(`${destination}/${filename}`, manifest),

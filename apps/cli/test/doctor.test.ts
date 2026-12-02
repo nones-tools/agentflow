@@ -47,7 +47,8 @@ function fakeClient(): ClientLike {
 describe("doctor", () => {
   test("reports config, socket, state and provider checks", async () => {
     const cwd = tempDir();
-    mkdirSync(join(cwd, "agentflow"));
+    // The default state directory is the agentflow home under HOME.
+    mkdirSync(join(cwd, "configs", "nones", "agentflow"), { recursive: true });
     const result = await runDoctor({
       config,
       configPath: join(cwd, "agentflow.config.json"),

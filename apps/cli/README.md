@@ -30,7 +30,6 @@ Create `agentflow.config.json` next to your project:
 
 ```json
 {
-  "stateDir": "~/.local/state/agentflow",
   "defaultProfile": "local",
   "profiles": {
     "local": {
@@ -153,6 +152,15 @@ stderr. `--help` works without loading config or connecting to a daemon.
 Global options include `--config`, `--profile`, `--socket`, `--state-dir`,
 `--json`, `--compact`, `--quiet`, `--help` and `--version`. Run
 `agentflow help <command>` for command-specific options.
+
+The table above lists the commands this build wires. Inspect, logs, config
+trust, named runs, run-level stop/continue, daemon shutdown/restart, and the
+`skill` / `update` commands are specified in
+[the workflow operations guide](https://github.com/nones-tools/agentflow/blob/main/docs/workflow-operations.md).
+A command is documented as available here only once `agentflow <command>
+--help` accepts it. The built-in skill installer that will back
+`agentflow skill install` already exists and is tested in this package, but it
+is not yet exposed as a command.
 
 Exit codes: `0` success, `1` runtime failure, `2` usage or config error, `3` not
 found, `4` timeout, `5` provider or doctor failure.

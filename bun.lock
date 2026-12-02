@@ -10,12 +10,13 @@
     },
     "apps/cli": {
       "name": "@nones/agentflow",
-      "version": "0.1.1",
+      "version": "0.5.0",
       "bin": {
         "agentflow": "./src/main.ts",
       },
       "dependencies": {
         "@nones/agentflow-beads": "workspace:^",
+        "@nones/agentflow-codex": "workspace:^",
         "@nones/agentflow-core": "workspace:^",
         "@nones/agentflow-opencode": "workspace:^",
         "@nones/agentflow-strategy-agent": "workspace:^",
@@ -26,36 +27,40 @@
     },
     "apps/core": {
       "name": "@nones/agentflow-core",
-      "version": "0.1.0",
+      "version": "0.5.0",
     },
     "modules/beads": {
       "name": "@nones/agentflow-beads",
-      "version": "0.1.1",
+      "version": "0.5.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:^",
       },
     },
+    "providers/codex": {
+      "name": "@nones/agentflow-codex",
+      "version": "0.5.0",
+    },
     "providers/opencode": {
       "name": "@nones/agentflow-opencode",
-      "version": "0.1.0",
+      "version": "0.5.0",
     },
     "strategy/agent": {
       "name": "@nones/agentflow-strategy-agent",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:^",
       },
     },
     "strategy/goal": {
       "name": "@nones/agentflow-strategy-goal",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:^",
       },
     },
     "strategy/workflow": {
       "name": "@nones/agentflow-strategy-workflow",
-      "version": "0.1.0",
+      "version": "0.5.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:^",
       },
@@ -65,6 +70,8 @@
     "@nones/agentflow": ["@nones/agentflow@workspace:apps/cli"],
 
     "@nones/agentflow-beads": ["@nones/agentflow-beads@workspace:modules/beads"],
+
+    "@nones/agentflow-codex": ["@nones/agentflow-codex@workspace:providers/codex"],
 
     "@nones/agentflow-core": ["@nones/agentflow-core@workspace:apps/core"],
 

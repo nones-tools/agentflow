@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow",
-  "version": "0.1.1",
+  "version": "0.5.0",
   "description": "Local multi-agent control plane CLI",
   "type": "module",
   "bin": {
@@ -48,6 +48,7 @@
   },
   "dependencies": {
     "@nones/agentflow-beads": "workspace:^",
+    "@nones/agentflow-codex": "workspace:^",
     "@nones/agentflow-core": "workspace:^",
     "@nones/agentflow-opencode": "workspace:^",
     "@nones/agentflow-strategy-agent": "workspace:^",

@@ -1,5 +1,6 @@
 import { extname, isAbsolute, resolve } from "node:path";
 import { CliError, NotFoundError, UsageError } from "./errors";
+import { cacheScript, type ScriptCacheEntry } from "./script-cache";
 import type { FlowFacade, LoadedScript } from "./types";
 
 const SCRIPT_EXTENSIONS = new Set([
@@ -11,14 +12,35 @@ const SCRIPT_EXTENSIONS = new Set([
   ".cts",
 ]);
 
+export interface LoadScriptOptions {
+  /** Override the agentflow home used for the source snapshot. */
+  home?: string;
+  /** Environment used only to locate the default agentflow home. */
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * A loaded script plus the snapshot taken before it ran. The snapshot is the
+ * exact source a retained run executed; `path` stays the original file because
+ * execution must preserve `import.meta` and relative import semantics.
+ */
+export type LoadedScriptWithSnapshot = LoadedScript & {
+  cache?: ScriptCacheEntry;
+};
+
 /**
  * Import a trusted script in the CLI process. There is deliberately no eval,
  * no dynamic source transport, and no server-side execution.
+ *
+ * The entry bytes are cached (content-addressed) before import so provenance
+ * is captured even if the import then fails. Cache failures are surfaced
+ * rather than silently degrading a run's provenance.
  */
 export async function loadScript(
   file: string,
   cwd = process.cwd(),
-): Promise<LoadedScript> {
+  options: LoadScriptOptions = {},
+): Promise<LoadedScriptWithSnapshot> {
   const path = isAbsolute(file) ? file : resolve(cwd, file);
   const extension = extname(path).toLowerCase();
   if (!SCRIPT_EXTENSIONS.has(extension)) {
@@ -38,6 +60,12 @@ export async function loadScript(
   if (!info.isFile()) {
     throw new UsageError(`script is not a regular file: ${path}`);
   }
+
+  const cache = await cacheScript(path, {
+    cwd,
+    ...(options.home !== undefined ? { home: options.home } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+  });
 
   let module: Record<string, unknown>;
   try {
@@ -62,6 +90,7 @@ export async function loadScript(
   return {
     path,
     fn: fn as (flow: FlowFacade) => unknown | Promise<unknown>,
+    cache,
   };
 }
 

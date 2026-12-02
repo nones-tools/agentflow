@@ -35,6 +35,10 @@ export function goalProtocolText(verifier?: GoalVerifierConfig): string {
   return lines.join("\n");
 }
 
+function protocolMarkerIndex(prompt: string): number {
+  return prompt.search(/^<<<AGENTFLOW_GOAL>>>[ \t]*\r?$/mu);
+}
+
 /**
  * Append the completion protocol unless the prompt already contains it.
  */
@@ -42,7 +46,7 @@ export function appendGoalProtocol(
   prompt: string,
   verifier?: GoalVerifierConfig,
 ): string {
-  if (prompt.includes(GOAL_PROTOCOL_MARKER)) {
+  if (protocolMarkerIndex(prompt) !== -1) {
     return prompt;
   }
   return `${prompt.trimEnd()}\n\n${goalProtocolText(verifier)}`;
@@ -58,7 +62,7 @@ export function buildGoalPrompt(
   verifier?: GoalVerifierConfig,
 ): string {
   const goalSection = `Goal:\n${goal}`;
-  const markerIndex = agentPrompt.indexOf(GOAL_PROTOCOL_MARKER);
+  const markerIndex = protocolMarkerIndex(agentPrompt);
   if (markerIndex !== -1) {
     const head = agentPrompt.slice(0, markerIndex).trimEnd();
     const tail = agentPrompt.slice(markerIndex);

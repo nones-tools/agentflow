@@ -39,3 +39,21 @@ Choose the agent strategy for one bounded turn. Choose the workflow strategy for
 The server enforces the shared quota for all profiles in the same quota group. Check `agentflow limits` before adjusting a concurrency configuration. Distinguish a provider cooldown from a failed assignment.
 
 For an OpenCode agent producing a named output, declare its artifact in the run plan and specify the final JSON shape in the prompt. For example, return `{"artifacts":{"findings":[]}}` for a JSON artifact with ID `findings`. Read the result through `flow.output(runId, "findings")` or the CLI.
+
+## Configured extensions and session context
+
+A trusted `agentflow.ts` or `agentflow.js` can import and instantiate
+`providers`, `strategies`, `modules` and `handlers` in its default export.
+Start `agentflow serve` with that configuration so its runtime methods stay
+in the daemon. A JSON config supplies data such as `profiles`,
+`skillDirectories` and `contextFiles`. Top-level paths are defaults for all
+profiles. Profile paths override them. An agent's script settings may
+replace either list independently. An empty list clears that inherited
+setting. Config paths are relative to the config file and script paths
+are relative to the agent's working directory.
+
+Treat context files as content shared with the selected provider. Specify
+only files the provider should see. Give orchestrators bounded task lists
+and pass worker results as data to the final reviewer. The repository's
+`examples/nested-pipeline.ts` shows separate Codex planning and review
+goals around an OpenCode workflow with per-agent goals.

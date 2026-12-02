@@ -26,3 +26,32 @@ Code owners may propose amendments to the coordinator. Until agreed, use these s
 - OpenCode exports `createOpenCodeAdapter(options?)`. Settings support a named local endpoint and authentication reference (read only by HTTP client, never inventory credentials). Port discovery/change requires deliberate profile configuration. Native JSON/SSE mapping is tested against recorded synthetic fixtures.
 - `@nones/agentflow-beads` exports a narrow injectable command runner, `createBoard({cwd, exec?})` supporting ready, show, claim, status, close, unblock, and the optional `createBeadsModule({cwd, write?, ...})` server module. CLI board commands use typed direct imports; the agent module registration is programmatic and off by default.
 - JS/TS workflow files export default async `(flow) => { ... }`. CLI injects client facade with start/append/status/send/seal and waitWave/output helpers. Initial user examples and a server bootstrap script live under examples/.
+
+## Workflow operations (0.2, in progress)
+
+User-facing behavior for inspection, logs, named runs, configuration trust,
+lifecycle and distribution is specified in
+[docs/specs/workflow-operations](specs/workflow-operations/README.md). This
+section records only the shared wire names those specs add, so
+implementations agree with each other. Schema and shape details stay in the
+specs until the commands are wired; this document only pins names.
+
+- Status vocabulary. Every surface that reports step or agent state uses one
+  vocabulary: `succeeded`, `failed`, `paused`, `blocked`, `skipped`,
+  `cancelled` and `interrupted`. Counts are split into terminal total and a
+  per-status breakdown, so a total never implies success on its own.
+- Run selector. Mutating commands take a stable run ID. Read-only commands
+  accept a run ID or a run display name. An ambiguous or cross-project name is
+  a usage error that lists the colliding IDs; it never silently picks one.
+  Names are mutable metadata; IDs and lineage are immutable.
+- Additive RPC. Inspection, logs and lifecycle mutations are new allowlisted
+  actions on the existing socket protocol. Existing engine methods, existing
+  command output shapes and existing exit codes keep their meaning.
+- Operation and receipt IDs. Attempts record the operation ID, native
+  turn/message ID and any admission receipt. A missing receipt is an
+  interrupted/unknown state, never an automatic retry.
+- Cursor pages. Page reads return a bounded record list, a next cursor and a
+  high-water mark; they never return an unbounded snapshot.
+
+These names are proposals until the wiring lands. The CLI examples in the
+README and skills that use them are marked as proposed on the same basis.

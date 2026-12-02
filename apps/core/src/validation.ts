@@ -4,9 +4,13 @@ import type {
   AgentSpec,
   ArtifactDeclaration,
   ArtifactType,
+  PlanHandler,
+  PlanHandlerStep,
+  PlanStepRef,
   Profile,
   ProviderAdapter,
   RunPlan,
+  RunPlanMetadata,
   Strategy,
   WaveSpec,
 } from "./types";
@@ -18,7 +22,21 @@ export interface ValidatedPlan {
   artifacts: ArtifactDeclaration[];
   sealed: boolean;
   profile?: string;
+  /** Trusted non-agent steps, in declaration order. */
+  scripts: PlanHandlerStep[];
+  metadata?: RunPlanMetadata;
+  gates: PlanHandlerStep[];
 }
+
+/** Step coordinates: `waveId` plus the step's ID inside that wave. */
+const STEP_REF_KEYS: ReadonlySet<string> = new Set(["waveId", "id"]);
+
+/**
+ * A step's `id`, `handler` and `dependsOn` may also carry executable-looking
+ * text from a template source. Only a safe handler name is accepted, so an
+ * unregistered snippet can never reach a runtime.
+ */
+const HANDLER_NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u;
 
 function fail(path: string, message: string): never {
   throw new AgentFlowError("validation", `${path}: ${message}`);
@@ -88,7 +106,132 @@ export function validateRunPlan(input: unknown): ValidatedPlan {
   const profile = optionalString(input.profile, "plan.profile");
   const sealed = optionalBoolean(input.sealed, "plan.sealed") ?? false;
 
-  return { waves, artifacts, sealed, profile };
+  const scripts = validateHandlerSteps(
+    input.scripts,
+    "script",
+    "plan.scripts",
+    waves,
+  );
+  const gates = validateHandlerSteps(input.gates, "gate", "plan.gates", waves);
+
+  if (input.metadata !== undefined && !isPlainObject(input.metadata)) {
+    fail("plan.metadata", "must be an object");
+  }
+  return {
+    waves,
+    artifacts,
+    sealed,
+    profile,
+    scripts,
+    gates,
+    ...(input.metadata === undefined
+      ? {}
+      : { metadata: input.metadata as unknown as RunPlanMetadata }),
+  };
+}
+
+function parseStepRef(value: unknown, path: string): PlanStepRef {
+  if (!isPlainObject(value)) fail(path, "must be an object");
+  for (const key of Object.keys(value)) {
+    if (!STEP_REF_KEYS.has(key)) {
+      fail(`${path}.${key}`, "is not a supported step reference field");
+    }
+  }
+  const waveId = assertId(value.waveId, `${path}.waveId`);
+  const id = assertId(value.id, `${path}.id`);
+  return { waveId, id };
+}
+
+function validateHandlerSteps(
+  input: unknown,
+  kind: "script" | "gate",
+  path: string,
+  waves: WaveSpec[],
+): PlanHandlerStep[] {
+  if (input === undefined) return [];
+  if (!Array.isArray(input)) fail(path, "must be an array");
+  const waveIds = new Set(waves.map((wave) => wave.id));
+  const seen = new Set<string>();
+  return input.map((raw, index) => {
+    const stepPath = `${path}[${index}]`;
+    if (!isPlainObject(raw)) fail(stepPath, "must be an object");
+    const stepId = assertId(raw.id, `${stepPath}.id`);
+    if (seen.has(stepId)) {
+      fail(`${stepPath}.id`, `duplicate ${kind} step id ${stepId}`);
+    }
+    seen.add(stepId);
+    for (const key of Object.keys(raw)) {
+      if (
+        key !== "id" &&
+        key !== "kind" &&
+        key !== "handler" &&
+        key !== "handlerVersion" &&
+        key !== "waveId" &&
+        key !== "dependsOn" &&
+        key !== "description" &&
+        key !== "cwd"
+      ) {
+        fail(
+          `${stepPath}.${key}`,
+          "is not a supported step field; a plan step declares only a trusted handler",
+        );
+      }
+    }
+    if (raw.kind !== undefined && raw.kind !== kind) {
+      fail(`${stepPath}.kind`, `must be ${kind}`);
+    }
+    const handler = assertId(raw.handler, `${stepPath}.handler`);
+    if (!HANDLER_NAME_SHAPE.test(handler)) {
+      fail(
+        `${stepPath}.handler`,
+        "must be a registered handler name, not executable text",
+      );
+    }
+    const handlerVersion = optionalString(
+      raw.handlerVersion,
+      `${stepPath}.handlerVersion`,
+    );
+    if (handlerVersion !== undefined && handlerVersion.trim() === "") {
+      fail(`${stepPath}.handlerVersion`, "must be a non-empty string");
+    }
+    const waveId =
+      optionalString(raw.waveId, `${stepPath}.waveId`) ??
+      (waves.length === 1 ? waves[0]?.id : undefined);
+    if (waveId === undefined) {
+      fail(`${stepPath}.waveId`, "must identify a wave in the plan");
+    }
+    if (!waveIds.has(waveId)) {
+      fail(`${stepPath}.waveId`, `unknown wave ${waveId}`);
+    }
+    const cwd = optionalString(raw.cwd, `${stepPath}.cwd`);
+    if (cwd !== undefined && cwd === "") {
+      fail(`${stepPath}.cwd`, "must be a non-empty string");
+    }
+    const description = optionalString(
+      raw.description,
+      `${stepPath}.description`,
+    );
+    const dependsRaw = raw.dependsOn;
+    let dependsOn: PlanStepRef[] | undefined;
+    if (dependsRaw !== undefined) {
+      if (!Array.isArray(dependsRaw)) {
+        fail(`${stepPath}.dependsOn`, "must be an array of step references");
+      }
+      dependsOn = dependsRaw.map((ref, refIndex) =>
+        parseStepRef(ref, `${stepPath}.dependsOn[${refIndex}]`),
+      );
+    }
+    return {
+      id: stepId,
+      kind,
+      handler,
+      ...(handlerVersion === undefined ? {} : { handlerVersion }),
+      ...(dependsOn === undefined ? {} : { dependsOn }),
+      ...(description === undefined ? {} : { description }),
+      waveId,
+      ...(cwd === undefined ? {} : { cwd }),
+    };
+  });
 }
 
 function validateWave(
@@ -305,6 +448,44 @@ export function validateStrategies(strategies: unknown): Strategy[] {
       typeof candidate.decide !== "function"
     ) {
       fail(`${path}.decide`, "must be a function when present");
+    }
+    return candidate;
+  });
+}
+
+/** `name@version` registry key used for handler lookup. */
+export function handlerKey(name: string, version: string): string {
+  return `${name}@${version}`;
+}
+
+/**
+ * Validate the trusted handler registry. An empty or omitted registry is valid
+ * and simply means the daemon executes no script or gate step; a plan that
+ * references one is then rejected before admission.
+ */
+export function validateHandlers(handlers: unknown): PlanHandler[] {
+  if (handlers === undefined) return [];
+  if (!Array.isArray(handlers)) fail("handlers", "must be an array");
+  const keys = new Set<string>();
+  return handlers.map((handler, index) => {
+    const path = `handlers[${index}]`;
+    if (handler === null || typeof handler !== "object") {
+      fail(path, "must be an object");
+    }
+    const candidate = handler as PlanHandler;
+    const name = assertId(candidate.name, `${path}.name`);
+    if (!HANDLER_NAME_SHAPE.test(name)) {
+      fail(`${path}.name`, "must be a plain handler name");
+    }
+    const version = assertId(candidate.version, `${path}.version`);
+    const key = handlerKey(name, version);
+    if (keys.has(key)) fail(`${path}.version`, `duplicate handler ${key}`);
+    keys.add(key);
+    if (candidate.kind !== "script" && candidate.kind !== "gate") {
+      fail(`${path}.kind`, "must be script or gate");
+    }
+    if (typeof candidate.run !== "function") {
+      fail(`${path}.run`, "must be a function");
     }
     return candidate;
   });

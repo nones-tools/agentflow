@@ -861,6 +861,297 @@ export function extractModelListing(value: unknown): ModelListing {
   return { shape: sawShape ? "known" : "unknown", models };
 }
 
+/** One concrete, directly usable model entry from an active-catalogue read. */
+export interface ActiveModelOption {
+  /** Exact `provider/id` string usable verbatim in agent/profile configuration. */
+  id: string;
+  provider: [string, string];
+  label?: string;
+  description?: string;
+  default?: boolean;
+  reasoningEfforts?: string[];
+}
+
+export interface ActiveProviderOption {
+  id: string;
+  name?: string;
+  models: ActiveModelOption[];
+}
+
+export interface ActiveCatalogue {
+  shape: "known" | "unknown";
+  providers: ActiveProviderOption[];
+  defaultModel?: string;
+  /** Provider ids advertised as present but explicitly not connected/authenticated. */
+  unconnected: string[];
+}
+
+const CONNECTED_KEYS = ["connected", "isConnected", "activated", "active"];
+const AUTH_KEYS = [
+  "authenticated",
+  "isAuthenticated",
+  "authorized",
+  "authorised",
+];
+const EXPOSED_KEYS = ["exposed", "expose", "public", "enabled"];
+
+function flag(
+  record: JsonRecord,
+  keys: readonly string[],
+): boolean | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "boolean") return value;
+  }
+  return undefined;
+}
+
+/** Whether a provider description is explicitly advertised as connected. */
+function connectedMarker(entry: JsonRecord): boolean | undefined {
+  for (const key of [...CONNECTED_KEYS, ...AUTH_KEYS]) {
+    const value = entry[key];
+    if (typeof value === "boolean") return value;
+  }
+  if (asString(entry.source) === "config") return true;
+  return undefined;
+}
+
+function excludedMarker(entry: JsonRecord): boolean {
+  for (const key of EXPOSED_KEYS) {
+    if (entry[key] === false) return true;
+  }
+  const connected = flag(entry, CONNECTED_KEYS);
+  if (connected === false) return true;
+  const authenticated = flag(entry, AUTH_KEYS);
+  if (authenticated === false) return true;
+  const origin = asString(entry.source) ?? asString(entry.origin);
+  return origin === "models.dev" || origin === "public" || origin === "catalog";
+}
+
+function reasoningEfforts(info: JsonRecord): string[] | undefined {
+  const efforts = info.reasoningEfforts ?? info.reasoningEffort ?? info.efforts;
+  if (Array.isArray(efforts)) {
+    const values = efforts
+      .map((entry) =>
+        isRecord(entry) ? asString(entry.name ?? entry.id) : asString(entry),
+      )
+      .filter((entry): entry is string => entry !== undefined);
+    if (values.length > 0) return dedupeStrings(values);
+  }
+  // Models.dev-style variants are exposed in OpenCode as reasoning effort levels.
+  const variants = info.variants;
+  if (isRecord(variants)) {
+    const keys = Object.keys(variants).filter((key) => key.length > 0);
+    if (keys.length > 0) return dedupeStrings(keys);
+  }
+  return undefined;
+}
+
+function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
+/**
+ * Parse the active model catalogue served by a local, authenticated endpoint.
+ *
+ * Unlike {@link extractModelListing} (a best-effort presence check), this keeps
+ * presentation metadata and reports connectivity explicitly. Unconnected or
+ * public inventory is collected in `unconnected` and never merged into
+ * `providers`, so a caller cannot accidentally treat public inventory as active.
+ */
+export function extractActiveCatalogue(value: unknown): ActiveCatalogue {
+  const body = unwrapData(value);
+  const seen = new Set<string>();
+  const providers: ActiveProviderOption[] = [];
+  const unconnected: string[] = [];
+  let shape: "known" | "unknown" = "unknown";
+
+  const pushProvider = (entry: JsonRecord, providerHint?: string) => {
+    const providerID =
+      asString(entry.id) ??
+      asString(entry.providerID) ??
+      asString(entry.providerId) ??
+      asString(entry.name) ??
+      providerHint;
+    if (!providerID) return;
+    // An explicit connected/authenticated marker always wins. Otherwise a
+    // provider that is explicitly unconnected or public inventory is recorded
+    // as excluded and never surfaces as an active model.
+    const excluded = connectedMarker(entry) === false || excludedMarker(entry);
+    if (excluded) {
+      if (!unconnected.includes(providerID)) unconnected.push(providerID);
+      return;
+    }
+    const models = providerModels(entry);
+    if (models === undefined) return;
+    const options: ActiveModelOption[] = [];
+    for (const model of models) {
+      if (isRecord(model) && excludedMarker(model)) continue;
+      const option = toActiveOption(providerID, model);
+      if (!option) continue;
+      if (seen.has(option.id)) continue;
+      seen.add(option.id);
+      options.push(option);
+    }
+    if (options.length === 0) return;
+    providers.push({
+      id: providerID,
+      ...(asString(entry.name) ? { name: asString(entry.name) } : {}),
+      models: options,
+    });
+  };
+
+  const visitList = (list: readonly unknown[]): boolean => {
+    let known = 0;
+    for (const entry of list) {
+      if (isRecord(entry) && providerModels(entry) !== undefined) {
+        pushProvider(entry);
+        known += 1;
+        continue;
+      }
+      if (isRecord(entry)) {
+        const option = toActiveOption(undefined, entry);
+        if (option) {
+          known += 1;
+          if (excludedMarker(entry)) continue;
+          const provider = option.provider[0];
+          let target = providers.find((candidate) => candidate.id === provider);
+          if (!target) {
+            target = { id: provider, models: [] };
+            providers.push(target);
+          }
+          if (!seen.has(option.id)) {
+            seen.add(option.id);
+            target.models.push(option);
+          }
+        }
+      }
+    }
+    return list.length === 0 || known === list.length;
+  };
+
+  if (Array.isArray(body)) {
+    shape = visitList(body) ? "known" : "unknown";
+  } else if (isRecord(body)) {
+    const lists: readonly unknown[] | undefined = Array.isArray(body.providers)
+      ? body.providers
+      : Array.isArray(body.models)
+        ? body.models
+        : undefined;
+    if (lists) {
+      shape = visitList(lists) ? "known" : "unknown";
+    }
+  }
+
+  const defaultModel = readDefaultModel(value) ?? readDefaultModel(body);
+
+  return {
+    shape,
+    providers,
+    ...(defaultModel ? { defaultModel } : {}),
+    unconnected,
+  };
+}
+
+function providerModels(entry: JsonRecord): readonly unknown[] | undefined {
+  for (const key of ["models", "items", "list"]) {
+    const candidate = entry[key];
+    if (Array.isArray(candidate)) return candidate;
+    if (isRecord(candidate)) {
+      return Object.entries(candidate).map(([id, model]) =>
+        isRecord(model) ? { id, ...model } : model,
+      );
+    }
+  }
+  return undefined;
+}
+
+function toActiveOption(
+  providerHint: string | undefined,
+  entry: unknown,
+): ActiveModelOption | undefined {
+  if (typeof entry === "string") {
+    if (!providerHint) return undefined;
+    const info: JsonRecord = {};
+    return buildOption(providerHint, entry, info);
+  }
+  if (!isRecord(entry)) return undefined;
+  const providerID =
+    asString(entry.providerID) ??
+    asString(entry.providerId) ??
+    asString(entry.provider) ??
+    providerHint;
+  const modelID =
+    asString(entry.modelID) ?? asString(entry.modelId) ?? asString(entry.model);
+  const id = asString(entry.id);
+  let provider = providerID;
+  let model = modelID;
+  if (provider && !model && id) {
+    const parsed = tryParseModelRef(id, "model catalogue");
+    if (parsed && parsed.providerID === provider) {
+      model = parsed.id;
+    } else {
+      model = id;
+    }
+  }
+  if (!provider && id) {
+    const parsed = tryParseModelRef(id, "model catalogue");
+    if (parsed) {
+      provider = parsed.providerID;
+      model = parsed.id;
+    }
+  }
+  if (!provider || !model) return undefined;
+  return buildOption(provider, model, entry);
+}
+
+function buildOption(
+  provider: string,
+  model: string,
+  info: JsonRecord,
+): ActiveModelOption {
+  const nameValue = asString(info.name) ?? asString(info.label);
+  // Only use a display name when it differs from the raw id; otherwise there is
+  // no human label worth carrying.
+  const label = nameValue && nameValue !== model ? nameValue : undefined;
+  const description = asString(info.description) ?? asString(info.summary);
+  const efforts = reasoningEfforts(info);
+  const isDefault =
+    info.default === true ||
+    info.isDefault === true ||
+    info.is_default === true ||
+    info.default === "true";
+  return {
+    id: `${provider}/${model}`,
+    provider: [provider, model],
+    ...(label ? { label } : {}),
+    ...(description ? { description } : {}),
+    ...(isDefault ? { default: true } : {}),
+    ...(efforts ? { reasoningEfforts: efforts } : {}),
+  };
+}
+
+function readDefaultModel(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const candidate = value.defaultModel ?? value.default;
+  if (typeof candidate === "string") {
+    const parsed = tryParseModelRef(candidate, "defaultModel");
+    return parsed ? modelToString(parsed) : undefined;
+  }
+  if (isRecord(candidate)) {
+    const parsed = tryParseModelRef(candidate, "defaultModel");
+    return parsed ? modelToString(parsed) : undefined;
+  }
+  return undefined;
+}
+
 export function classifyRateLimit(
   body: unknown,
   rawText: string,

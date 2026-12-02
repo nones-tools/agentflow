@@ -12,6 +12,7 @@ on:
           - "@nones/agentflow"
           - "@nones/agentflow-core"
           - "@nones/agentflow-opencode"
+          - "@nones/agentflow-codex"
           - "@nones/agentflow-beads"
           - "@nones/agentflow-strategy-agent"
           - "@nones/agentflow-strategy-workflow"

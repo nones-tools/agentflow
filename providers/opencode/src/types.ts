@@ -109,6 +109,20 @@ export interface ModelRef {
 }
 
 /**
+ * One model the connected local endpoint exposes. `id` is the exact
+ * `provider/model` string usable verbatim in agent or profile configuration.
+ * `provider` is the separate provider id when it is known.
+ */
+export interface ActiveModel {
+  id: string;
+  label?: string;
+  provider?: string;
+  description?: string;
+  default?: boolean;
+  reasoningEfforts?: string[];
+}
+
+/**
  * Authentication is always supplied as a reference. The HTTP client asks the
  * trusted host application to resolve the reference; it never reads token
  * files, environment variables, or credential stores itself.
@@ -163,6 +177,11 @@ export interface OpenCodeProfileSettings {
   headers?: Record<string, string>;
   /** Disable SSE observation (message/wait polling is still used). */
   eventStream?: boolean;
+  /**
+   * Opt in to mirroring normalized visible history into the host store. Off by
+   * default; `true` or `"enabled"` enable it, anything else leaves it off.
+   */
+  historyIntake?: boolean | "enabled" | "disabled";
 }
 
 export interface OpenCodeAdapterOptions {

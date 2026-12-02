@@ -10,7 +10,14 @@ import {
 } from "./args";
 import { runBoardCommand, type BoardCommandOptions } from "./board-command";
 import { closeClient, connectClient } from "./client";
-import { startServer, type ComposeOptions, type ServerHandle } from "./compose";
+import {
+  startServer,
+  composeProviders,
+  daemonLockPath,
+  waitForLockRelease,
+  type ComposeOptions,
+  type ServerHandle,
+} from "./compose";
 import {
   assertShortSocketPath,
   loadConfig,
@@ -18,20 +25,36 @@ import {
   resolveDefaultProfile,
   resolveSocketPath,
   resolveStateDir,
+  trustProjectConfig,
   type Env,
   type LoadedConfig,
 } from "./config";
+import {
+  configTrustPath,
+  discoverConfig,
+  resolveAgentflowHome,
+  type ConfigSource,
+} from "./config-discovery";
 import { runDoctor } from "./doctor";
+import { listModelCatalogues } from "./models";
 import {
   CliError,
+  ConfigError,
   NotFoundError,
+  TimeoutError,
   UsageError,
   exitCodeFor,
   formatError,
 } from "./errors";
 import { createFlow, normalizeWaves } from "./flow";
 import { CLI_VERSION, renderCommandHelp, renderMainHelp } from "./help";
+import { inspectRuns, readRunLogs } from "./inspection";
 import { stableStringify, writeJson } from "./json";
+import {
+  applyStateImport,
+  planStateImport,
+  StateImportError,
+} from "./state-import";
 import { emitArtifact } from "./output";
 import {
   COMMAND_OPTION_DEFINITIONS,
@@ -40,7 +63,32 @@ import {
   normalizeArgv,
   parsedArgsFromCommand,
 } from "./program";
+import {
+  assertApproval,
+  assertPositionalCount,
+  drainDaemon,
+  isDrainTimeout,
+  normalizeRuns as normalizeRunLookups,
+  operationResult,
+  parseConcurrency,
+  parseDuration,
+  parseRetrySelection,
+  pollUntil,
+  readJsonSource,
+  readWorkflowInput,
+  resolveRunReference,
+  routeAmend,
+  routeContinue,
+  routeLimit,
+  routePause,
+  routeRetry,
+  runScript,
+  timeoutError,
+  workflowTemplateSources,
+  type RoutedRuntime,
+} from "./routing";
 import { loadScript } from "./script";
+import { runSkillCommand } from "./skills/command";
 import { readUtf8 } from "./text";
 import type {
   ClientLike,
@@ -49,6 +97,17 @@ import type {
   WaveSpec,
   Writer,
 } from "./types";
+import {
+  defaultGlobalRoot,
+  runUpdate,
+  type UpdateDependencies,
+  resolveBunExecutable,
+} from "./update";
+import {
+  discoverWorkflowTemplates,
+  planWorkflowTemplate,
+  type DiscoveredWorkflowTemplate,
+} from "./workflow-templates";
 import { watchRun } from "./watch";
 
 export interface CliDeps {
@@ -68,6 +127,18 @@ export interface CliDeps {
   now?: () => number;
   randomUUID?: () => string;
   isTTY?: boolean;
+  /** Trust an executable project config (`config trust`); tests override it. */
+  trustConfig?: typeof trustProjectConfig;
+  /** Read-only config discovery for `config show`. */
+  discoverConfig?: typeof discoverConfig;
+  /** Distribution commands; tests override them to avoid network or writes. */
+  runSkillCommand?: typeof runSkillCommand;
+  runUpdate?: typeof runUpdate;
+  /** Update dependencies injected for `update` (fetch, Bun runner, global root). */
+  updateDeps?: Partial<UpdateDependencies>;
+  /** Workflow template helpers; absent modules report that they are unavailable. */
+  discoverWorkflowTemplates?: typeof discoverWorkflowTemplates;
+  planWorkflowTemplate?: typeof planWorkflowTemplate;
 }
 
 interface CommandContext {
@@ -85,6 +156,18 @@ interface ConnectedContext {
   loaded: LoadedConfig;
   socketPath: string;
   defaultProfile?: string;
+}
+
+interface WorkflowCommandContext {
+  cwd: string;
+  env: Env;
+  stdout: Writer;
+  compact: boolean;
+  deps: CliDeps;
+  /** Connection helper: only `workflow run` needs a daemon. */
+  withClient: <T>(
+    fn: (connected: ConnectedContext) => Promise<T>,
+  ) => Promise<T>;
 }
 
 export async function runCli(deps: CliDeps = {}): Promise<number> {
@@ -277,7 +360,7 @@ async function executeCommand(
         context.stderr.write(`agentflow: serving on ${handle.socketPath}\n`);
       }
       if (deps.startServer === undefined) {
-        installServerSignals(handle);
+        installServerSignals(handle, { stderr: context.stderr });
       }
       return 0;
     }
@@ -287,13 +370,42 @@ async function executeCommand(
       if (parsed.positionals.length > 1) {
         throw new UsageError(`unexpected argument "${parsed.positionals[1]}"`);
       }
+      const name = option(parsed, "name");
+      if (name !== undefined && name.trim().length === 0) {
+        throw new UsageError("--name cannot be empty");
+      }
       const loader = deps.loadScript ?? loadScript;
-      const script = await loader(scriptPath, cwd);
       await withClient(async ({ client, defaultProfile }) => {
-        const flow = flowFor(client, defaultProfile);
-        const result = await script.fn(flow);
+        const { result, provenance } = await runScript({
+          scriptPath,
+          cwd,
+          client,
+          ...(name !== undefined ? { name } : {}),
+          load: loader,
+          flowOptions: {
+            cwd,
+            ...(defaultProfile !== undefined ? { defaultProfile } : {}),
+            ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+            ...(deps.now !== undefined ? { now: deps.now } : {}),
+            ...(deps.randomUUID !== undefined
+              ? { randomUUID: deps.randomUUID }
+              : {}),
+          },
+        });
         if (result !== undefined) {
           writeJson(context.stdout, result, context.compact);
+          return;
+        }
+        // No script result: still report the applied naming/provenance so a
+        // named run is discoverable from the output.
+        if (
+          provenance.defaults instanceof Array &&
+          provenance.defaults.length > 0 &&
+          !context.quiet
+        ) {
+          context.stderr.write(
+            `${stableStringify(provenance, context.compact)}\n`,
+          );
         }
       });
       return 0;
@@ -525,6 +637,335 @@ async function executeCommand(
       return 0;
     }
 
+    case "stop":
+    case "pause": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      assertPositionalCount(parsed.positionals, 1, command);
+      await withClient(async ({ client }) => {
+        const operation = await routePause({ client, runId });
+        writeJson(
+          context.stdout,
+          operationResult(command, operation),
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "continue": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      assertPositionalCount(parsed.positionals, 1, "continue");
+      await withClient(async ({ client }) => {
+        const operation = await routeContinue({ client, runId });
+        writeJson(
+          context.stdout,
+          operationResult("continue", operation),
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "retry": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      assertPositionalCount(parsed.positionals, 1, "retry");
+      const selection = parseRetrySelection(parsed.flags);
+      await withClient(async ({ client }) => {
+        const operation = await routeRetry({ client, runId, selection });
+        writeJson(
+          context.stdout,
+          operationResult("retry", operation),
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "limit": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      assertPositionalCount(parsed.positionals, 1, "limit");
+      const maxConcurrent = parseConcurrency(option(parsed, "concurrency"));
+      await withClient(async ({ client }) => {
+        const operation = await routeLimit({ client, runId, maxConcurrent });
+        writeJson(
+          context.stdout,
+          operationResult("limit", operation, { maxConcurrent }),
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "amend": {
+      const runId = requirePositional(parsed, 0, "run ID");
+      assertPositionalCount(parsed.positionals, 1, "amend");
+      const apply = parsed.flags.has("apply");
+      const newRunId = option(parsed, "new-run-id");
+      if (newRunId !== undefined && !apply) {
+        throw new UsageError(
+          "--new-run-id requires --apply; a preview creates nothing",
+        );
+      }
+      const input = await readJsonSource({
+        inline: option(parsed, "json"),
+        file: option(parsed, "plan"),
+        readStdin: deps.readStdin ?? defaultReadStdin,
+        readFile: (path) => readFileOrThrow(resolve(cwd, path), "plan"),
+        label: "amend",
+      });
+      await withClient(async ({ client }) => {
+        const operation = await routeAmend({
+          client,
+          runId,
+          amendment: {
+            input,
+            ...(newRunId !== undefined ? { newRunId } : {}),
+            apply,
+          },
+        });
+        writeJson(
+          context.stdout,
+          operationResult("amend", operation, {
+            applied: apply,
+            ...(newRunId !== undefined ? { newRunId } : {}),
+          }),
+          context.compact,
+        );
+      });
+      return 0;
+    }
+
+    case "shutdown": {
+      const graceMs = parseDuration(option(parsed, "grace"), "--grace");
+      return await withClient(async ({ client }) => {
+        const report = await drainDaemon(client, graceMs);
+        writeJson(context.stdout, report, context.compact);
+        // A grace deadline is a timeout, not a success: admitted or uncertain
+        // work was preserved for reconciliation.
+        return isDrainTimeout(report) ? 4 : 0;
+      });
+    }
+
+    case "restart": {
+      const graceMs = parseDuration(option(parsed, "grace"), "--grace");
+      const waitMs = parseDuration(option(parsed, "wait"), "--wait") ?? 30_000;
+      const runtime: RoutedRuntime = {
+        ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+        ...(deps.now !== undefined ? { now: deps.now } : {}),
+      };
+      const loaded = await getConfig();
+      selectedProfile(loaded);
+      const stateDir = resolveStateDir(loaded.config, {
+        cwd,
+        env,
+        flag: option(parsed, "state-dir"),
+      });
+      const socketPath = socketFor(loaded);
+
+      // 1. Drain the running daemon. An unreachable socket means there is no
+      //    old generation to stop; a drain that times out still has to release
+      //    its lock before a replacement starts, so keep waiting for it.
+      let drainReport: unknown = null;
+      let connected = false;
+      try {
+        const client = await connect({ socketPath });
+        connected = true;
+        try {
+          drainReport = await drainDaemon(client, graceMs);
+        } finally {
+          await closeClient(client);
+        }
+      } catch (error) {
+        if (!isConnectionFailure(error)) throw error;
+        connected = false;
+        drainReport = { outcome: "absent", reason: message(error) };
+      }
+
+      // 2. Never start while the previous generation still owns the lock.
+      if (connected) {
+        const released = await waitForLockRelease(stateDir, {
+          timeoutMs: waitMs,
+          ...runtime,
+        });
+        if (!released) {
+          throw timeoutError(
+            `release of ${daemonLockPath(stateDir)} before restart`,
+            waitMs,
+          );
+        }
+      }
+
+      // 3. Start the replacement with the same config, home, state and socket.
+      const start = deps.startServer ?? startServer;
+      const handle = await start({
+        config: loaded.config,
+        ...(loaded.path !== undefined ? { configPath: loaded.path } : {}),
+        cwd,
+        env,
+        ...(option(parsed, "profile") !== undefined
+          ? { profile: option(parsed, "profile") }
+          : {}),
+        socketPath,
+        stateDir,
+      });
+      if (!context.quiet) {
+        context.stderr.write(`agentflow: serving on ${handle.socketPath}\n`);
+      }
+      if (deps.startServer === undefined) {
+        installServerSignals(handle, { stderr: context.stderr });
+      }
+      writeJson(
+        context.stdout,
+        {
+          restarted: true,
+          socketPath: handle.socketPath,
+          stateDir: handle.stateDir,
+          defaultProfile: handle.defaultProfile,
+          previous: drainReport,
+        },
+        context.compact,
+      );
+      return 0;
+    }
+
+    case "inspect":
+    case "logs": {
+      assertPositionalCount(parsed.positionals, 1, command);
+      const { config } = await getConfig();
+      const stateDir = resolveStateDir(config, {
+        cwd,
+        env,
+        flag: option(parsed, "state-dir"),
+      });
+      const shared = {
+        stateDir,
+        out: context.stdout,
+        err: context.stderr,
+        json: parsed.flags.has("json") || context.compact,
+        agent: option(parsed, "agent"),
+        after: option(parsed, "after"),
+        limit: option(parsed, "limit"),
+        follow: parsed.flags.has("follow"),
+      };
+      if (command === "inspect") {
+        await inspectRuns({
+          ...shared,
+          selector: parsed.positionals[0],
+          project: option(parsed, "project"),
+          phase: option(parsed, "phase"),
+          round: option(parsed, "round"),
+          failed: parsed.flags.has("failed"),
+        });
+      } else {
+        await readRunLogs({
+          ...shared,
+          run: requirePositional(parsed, 0, "run ID or name"),
+          step: option(parsed, "step"),
+          level: option(parsed, "level"),
+        });
+      }
+      return 0;
+    }
+
+    case "state": {
+      assertPositionalCount(parsed.positionals, 1, "state");
+      if (parsed.positionals[0] !== "import") {
+        throw new UsageError("state requires the import subcommand");
+      }
+      const from = option(parsed, "from");
+      if (from === undefined)
+        throw new UsageError("state import requires --from");
+      if (parsed.flags.has("apply") && parsed.flags.has("dry-run")) {
+        throw new UsageError("choose either --apply or --dry-run");
+      }
+      const { config } = await getConfig();
+      const to =
+        option(parsed, "to") ??
+        resolveStateDir(config, {
+          cwd,
+          env,
+          flag: option(parsed, "state-dir"),
+        });
+      try {
+        const migrate = parsed.flags.has("apply")
+          ? applyStateImport
+          : planStateImport;
+        const result = migrate({
+          from: resolve(cwd, from),
+          to: resolve(cwd, to),
+        });
+        writeJson(context.stdout, result, context.compact);
+        return result.ok ? 0 : 1;
+      } catch (error) {
+        if (error instanceof StateImportError && error.code === "not_found") {
+          throw new NotFoundError(error.message);
+        }
+        throw error;
+      }
+    }
+
+    case "config": {
+      return await runConfigCommand(parsed, {
+        cwd,
+        env,
+        stdout: context.stdout,
+        stderr: context.stderr,
+        compact: context.compact,
+        deps,
+      });
+    }
+
+    case "workflow": {
+      return await runWorkflowCommand(parsed, {
+        cwd,
+        env,
+        stdout: context.stdout,
+        compact: context.compact,
+        deps,
+        withClient,
+      });
+    }
+
+    case "skill": {
+      const runSkill = deps.runSkillCommand ?? runSkillCommand;
+      const result = await runSkill({
+        args: parsed,
+        cwd,
+        env,
+        version: CLI_VERSION,
+      });
+      writeJson(context.stdout, result, context.compact);
+      // A skill command that planned or refused to change files is not a
+      // failure; only an install that reported an error is.
+      return result.ok ? 0 : 1;
+    }
+
+    case "update": {
+      const runUpdateImpl = deps.runUpdate ?? runUpdate;
+      const result = await runUpdateImpl({
+        ...(option(parsed, "version") !== undefined
+          ? { version: option(parsed, "version") }
+          : {}),
+        ...(parsed.flags.has("check") ? { check: true } : {}),
+        cwd,
+        env,
+        entrypoint: process.argv[1],
+        minimumBun: "1.4.5",
+        deps: updateDependencies(deps, env),
+      });
+      writeJson(
+        context.stdout,
+        {
+          ...result,
+          ...(result.action === "installed" && parsed.flags.has("with-skills")
+            ? { skills: await updateSkills(parsed, { cwd, env, deps }) }
+            : {}),
+        },
+        context.compact,
+      );
+      return result.ok ? 0 : 1;
+    }
+
     case "providers": {
       const loaded = await getConfig();
       const defaultProfile = selectedProfile(loaded);
@@ -539,6 +980,32 @@ async function executeCommand(
         context.compact,
       );
       return 0;
+    }
+
+    case "models": {
+      assertPositionalCount(parsed.positionals, 0, "models");
+      const loaded = await getConfig();
+      const requested = option(parsed, "profile");
+      const all = parsed.flags.has("all");
+      if (all && requested !== undefined)
+        throw new UsageError("models accepts --all or --profile");
+      const configured = selectedProfile(loaded);
+      const ids =
+        all || configured === undefined
+          ? Object.keys(loaded.config.profiles).sort()
+          : [configured];
+      const profiles = Object.fromEntries(
+        ids.map((id) => [id, loaded.config.profiles[id]!]),
+      );
+      const providers = await composeProviders({
+        config: { ...loaded.config, profiles, defaultProfile: undefined },
+        cwd,
+        env,
+        ...(ids[0] === undefined ? {} : { profile: ids[0] }),
+      });
+      const result = await listModelCatalogues(providers, configured);
+      writeJson(context.stdout, result, context.compact);
+      return result.ok ? 0 : 5;
     }
 
     case "doctor": {
@@ -868,22 +1335,342 @@ function isNotFound(error: unknown): boolean {
   );
 }
 
-function installServerSignals(handle: ServerHandle): void {
-  let closing = false;
-  const shutdown = async (): Promise<void> => {
-    if (closing) return;
-    closing = true;
+/**
+ * Graceful stop for `serve`. SIGINT/SIGTERM drain the embedded core handle so
+ * admitted steps settle and checkpoints commit; the exit code and stderr
+ * report what actually happened. A drain error is never turned into success.
+ */
+function installServerSignals(
+  handle: ServerHandle,
+  options: { graceMs?: number; stderr?: Writer } = {},
+): void {
+  let stopping = false;
+  const stop = async (signal: NodeJS.Signals): Promise<number> => {
+    const stderr = options.stderr ?? process.stderr;
     try {
-      await handle.close();
-    } catch {
-      // The daemon may already have been torn down.
+      if (typeof handle.drain === "function") {
+        const report = await handle.drain(
+          options.graceMs === undefined ? {} : { graceMs: options.graceMs },
+        );
+        if (isRecord(report) && isDrainTimeout(report as { outcome: string })) {
+          stderr.write(
+            `agentflow: ${signal} drain reached its grace deadline; admitted or uncertain work was preserved for reconciliation\n`,
+          );
+          return 4;
+        }
+      } else {
+        // Older host handles only expose close(); report the weaker path.
+        stderr.write(
+          `agentflow: ${signal} stopping without a bounded drain (handle has no drain())\n`,
+        );
+        await handle.close();
+      }
+      return 0;
+    } catch (error) {
+      stderr.write(`agentflow: ${signal} drain failed: ${message(error)}\n`);
+      return 1;
     }
   };
-  const onSignal = (): void => {
-    void shutdown().finally(() => process.exit(0));
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (stopping) return;
+    stopping = true;
+    void stop(signal).then(
+      (code) => process.exit(code),
+      (error: unknown) => {
+        process.stderr.write(
+          `agentflow: ${signal} drain failed: ${message(error)}\n`,
+        );
+        process.exit(1);
+      },
+    );
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", () => onSignal("SIGINT"));
+  process.once("SIGTERM", () => onSignal("SIGTERM"));
+}
+
+/** Treat an unreachable socket as "no old daemon" for `restart` only. */
+function isConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (
+    error instanceof CliError &&
+    error.message.startsWith("cannot connect to local AgentFlow daemon")
+  ) {
+    return true;
+  }
+  return (
+    "code" in error &&
+    error.code === "ipc" &&
+    error.message.startsWith("could not connect to ")
+  );
+}
+
+async function readFileOrThrow(path: string, label: string): Promise<string> {
+  try {
+    return await readUtf8(Bun.file(path));
+  } catch (error) {
+    if (isNotFound(error))
+      throw new NotFoundError(`${label} file not found: ${path}`);
+    throw new CliError(`cannot read ${label} file ${path}: ${message(error)}`);
+  }
+}
+
+interface ConfigCommandContext {
+  cwd: string;
+  env: Env;
+  stdout: Writer;
+  stderr: Writer;
+  compact: boolean;
+  deps: CliDeps;
+}
+
+/**
+ * `agentflow config trust [path] | show`.
+ *
+ * `trust` records a grant for one exact file hash; `show` reports the read-only
+ * discovery plan. Neither subcommand executes the config.
+ */
+async function runConfigCommand(
+  parsed: ParsedArgs,
+  context: ConfigCommandContext,
+): Promise<number> {
+  const subcommand = parsed.positionals[0];
+  const target = parsed.positionals[1];
+  if (parsed.positionals.length > 2) {
+    throw new UsageError(`unexpected argument "${parsed.positionals[2]}"`);
+  }
+  const { cwd, env, stdout, compact, deps } = context;
+
+  if (subcommand === "trust") {
+    const trust = deps.trustConfig ?? trustProjectConfig;
+    const path = target ?? option(parsed, "config");
+    if (path === undefined) {
+      throw new UsageError(
+        "config trust needs a config path",
+        "run `agentflow config trust ./agentflow.ts`",
+      );
+    }
+    const result = await trust(path, { env });
+    writeJson(stdout, result, compact);
+    if (!result.trusted) {
+      throw new ConfigError(
+        `refusing to trust ${result.path}: ${result.reason}`,
+      );
+    }
+    return 0;
+  }
+
+  if (subcommand === "show") {
+    const discover = deps.discoverConfig ?? discoverConfig;
+    const plan = await discover({
+      cwd,
+      env,
+      ...(option(parsed, "config") !== undefined
+        ? { configFlag: option(parsed, "config") }
+        : {}),
+    });
+    const sources: ConfigSource[] = plan.sources;
+    writeJson(
+      stdout,
+      {
+        effective: plan.effective?.path ?? null,
+        sources: sources.map((source) => ({
+          layer: source.layer,
+          path: source.path,
+          origin: source.origin,
+          format: source.format,
+          loader: source.loader,
+          trust: source.trust,
+          ...(source.reason !== undefined ? { reason: source.reason } : {}),
+        })),
+        warnings: plan.warnings ?? [],
+        trustStore: configTrustPath(env),
+      },
+      compact,
+    );
+    return 0;
+  }
+
+  throw new UsageError(
+    subcommand === undefined
+      ? "config needs a subcommand: trust or show"
+      : `unknown config subcommand "${subcommand}"`,
+    "use `agentflow config trust <path>` or `agentflow config show`",
+  );
+}
+
+/**
+ * `agentflow workflow list|plan|run`.
+ *
+ * Templates are JSON data: `list` and `plan` never connect to a daemon and
+ * never execute template source. Only `run` admits the same plan the preview
+ * showed, and only after an optional `--approve` digest check.
+ */
+async function runWorkflowCommand(
+  parsed: ParsedArgs,
+  context: WorkflowCommandContext,
+): Promise<number> {
+  const { cwd, env, stdout, compact, deps } = context;
+  const subcommand = parsed.positionals[0];
+  const readStdin = deps.readStdin ?? defaultReadStdin;
+  const sources = workflowTemplateSources({
+    cwd,
+    home: resolveAgentflowHome(env),
+    ...(option(parsed, "dir") !== undefined
+      ? { dir: option(parsed, "dir") as string }
+      : {}),
+  });
+
+  if (subcommand === "list") {
+    assertPositionalCount(parsed.positionals, 1, "workflow list");
+    const discover =
+      deps.discoverWorkflowTemplates ?? discoverWorkflowTemplates;
+    const templates = discover(sources);
+    writeJson(
+      stdout,
+      {
+        sources,
+        templates,
+        invalid: templates.filter(
+          (entry: DiscoveredWorkflowTemplate) => entry.invalid !== undefined,
+        ),
+      },
+      compact,
+    );
+    return 0;
+  }
+
+  if (subcommand === "plan" || subcommand === "run") {
+    const name = parsed.positionals[1];
+    if (name === undefined) {
+      throw new UsageError(
+        `workflow ${subcommand} needs a template name`,
+        "run `agentflow workflow list` to see available templates",
+      );
+    }
+    assertPositionalCount(parsed.positionals, 2, `workflow ${subcommand}`);
+    const plan = deps.planWorkflowTemplate ?? planWorkflowTemplate;
+    const input = await readWorkflowInput({
+      value: option(parsed, "input"),
+      cwd,
+      readFile: (path: string) => readFileOrThrow(path, "workflow input"),
+      readStdin,
+    });
+    const preview = plan({ sources, name, input });
+    const approve = option(parsed, "approve");
+    if (subcommand === "plan") {
+      if (approve !== undefined) {
+        throw new UsageError(
+          "--approve only applies to `workflow run`",
+          "run `agentflow workflow run <name> --approve <digest>`",
+        );
+      }
+      writeJson(stdout, preview, compact);
+      return 0;
+    }
+    // The previewed digest is the only thing an approval binds to; an edited
+    // template produces a different digest and refuses the stale approval.
+    assertApproval(preview.planDigest, approve);
+    return await context.withClient(async ({ client, defaultProfile }) => {
+      // The `workflow` strategy takes an already validated RunPlan as its
+      // input, so `run` admits exactly the plan the preview returned.
+      const started = await client.start({
+        strategy: "workflow",
+        input: preview.plan,
+        name,
+        projectDir: cwd,
+        ...(defaultProfile !== undefined ? { profile: defaultProfile } : {}),
+      });
+      writeJson(
+        stdout,
+        {
+          template: name,
+          planDigest: preview.planDigest,
+          approved: approve !== undefined,
+          run: started,
+        },
+        compact,
+      );
+      return 0;
+    });
+  }
+
+  throw new UsageError(
+    subcommand === undefined
+      ? "workflow needs a subcommand: list, plan or run"
+      : `unknown workflow subcommand "${subcommand}"`,
+    "use `agentflow workflow list`, `plan <name>` or `run <name>`",
+  );
+}
+
+/**
+ * `update --with-skills` reinstalls the packaged skills after a successful
+ * package change. A skill failure is reported alongside the update result and
+ * never turns a successful install into a reported failure.
+ */
+async function updateSkills(
+  parsed: ParsedArgs,
+  context: { cwd: string; env: Env; deps: CliDeps },
+): Promise<unknown> {
+  const runSkill = context.deps.runSkillCommand ?? runSkillCommand;
+  const target = option(parsed, "target");
+  const scope = option(parsed, "scope");
+  const options: Map<string, string[]> = new Map();
+  if (target !== undefined) options.set("target", [target]);
+  if (scope !== undefined) options.set("scope", [scope]);
+  const skillArgs: ParsedArgs = {
+    command: "skill",
+    positionals: ["install"],
+    options,
+    flags: new Set(["all"]),
+    raw: parsed.raw,
+  };
+  try {
+    const result = await runSkill({
+      args: skillArgs,
+      cwd: context.cwd,
+      env: context.env,
+      version: CLI_VERSION,
+    });
+    return result;
+  } catch (error) {
+    return { ok: false, error: message(error) };
+  }
+}
+
+/**
+ * Defaults for `update`. Bun is run with an exact argv array and a fixed
+ * cwd/env; `--check` never reaches `run` because core only installs on apply.
+ */
+function updateDependencies(deps: CliDeps, env: Env): UpdateDependencies {
+  const injected = deps.updateDeps ?? {};
+  return {
+    fetch:
+      injected.fetch ??
+      ((url: string, signal: AbortSignal) => globalThis.fetch(url, { signal })),
+    run:
+      injected.run ??
+      (async (
+        argv: readonly string[],
+        options: { cwd: string; env: Record<string, string | undefined> },
+      ) => {
+        const child = Bun.spawn({
+          cmd:
+            argv[0] === "add" ? [resolveBunExecutable(), ...argv] : [...argv],
+          cwd: options.cwd,
+          env: options.env as Record<string, string>,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]);
+        return { code, stdout, stderr };
+      }),
+    resolveGlobalRoot:
+      injected.resolveGlobalRoot ?? (() => defaultGlobalRoot(env)),
+  };
 }
 
 function message(error: unknown): string {

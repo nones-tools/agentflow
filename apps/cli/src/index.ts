@@ -1,3 +1,4 @@
+export { defineConfig } from "./config";
 export { runCli, type CliDeps } from "./cli";
 export {
   buildCoreProfiles,
@@ -6,10 +7,12 @@ export {
   resolveDefaultProfile,
   resolveSocketPath,
   resolveStateDir,
+  trustProjectConfig,
   type CliConfig,
   type ConfigProfile,
   type Env,
   type LoadedConfig,
+  type ProjectConfigTrustResult,
 } from "./config";
 export {
   composeProviders,

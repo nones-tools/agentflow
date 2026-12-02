@@ -28,6 +28,8 @@ argument parsing.
 ## Documentation
 
 - [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
+- [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates (0.2, partly proposed).
+- [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.
 - [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
 - [docs/release.md](docs/release.md) — per-package verification, dry-runs and the release workflow.
 - [test/README.md](test/README.md) — the offline, deterministic test harness.
@@ -76,6 +78,13 @@ workflow, use the Beads board, or write a custom module. Skills are installed
 per user (or per project); copy the directory your agent expects. Public API
 changes must update the affected skills in the same change.
 
+Operating long-lived runs — inspection, logs, config trust, stop/resume,
+daemon shutdown and restart, and package-level skill install/update commands —
+is described in [docs/workflow-operations.md](docs/workflow-operations.md).
+The commands introduced there that are not in the table under
+[Commands](#commands) below are still being wired; treat them as proposed until
+`agentflow <command> --help` on your installed version lists them.
+
 ## Local model
 
 ```
@@ -98,7 +107,6 @@ Create `agentflow.config.json` (or pass `--config`):
 
 ```json
 {
-  "stateDir": "~/.local/state/agentflow",
   "defaultProfile": { "env": "AGENTFLOW_PROFILE", "fallback": "local" },
   "profiles": {
     "local": {
@@ -147,12 +155,21 @@ bun apps/cli/src/main.ts watch <run-id> --config agentflow.config.json
 
 ## Configuration
 
-`--config <path>` selects a JSON file. When omitted, the CLI checks, in order:
+`--config <path>` (or `$AGENTFLOW_CONFIG`) selects a file, which replaces the
+project layer. Otherwise the CLI checks, in order:
 
-1. `$AGENTFLOW_CONFIG`
-2. `./agentflow.config.json`
-3. `./agentflow.json`
-4. `$XDG_CONFIG_HOME/agentflow/config.json` or `~/.config/agentflow/config.json`
+1. The global `$AGENTFLOW_HOME/config/agentflow.json`, `.ts` or `.js`, defaulting
+   to `~/configs/nones/agentflow/config/`; the former
+   `$XDG_CONFIG_HOME/agentflow/config.json` or `~/.config/agentflow/config.json`
+   is used only as a legacy fallback.
+2. The single `agentflow.json`, `agentflow.ts` or `agentflow.js` in the
+   directory the CLI was invoked from, keeping `./agentflow.config.json` as an
+   alias when no canonical file exists. Ancestor directories are not searched.
+
+Auto-discovered JSON is data. Executable `.ts`/`.js` configs run only after
+`agentflow config trust [path]` records a grant for their current contents; the
+hash covers static local imports inside the config directory. An explicit
+`--config` authorizes that file for the invocation.
 
 A missing explicitly selected file is a configuration error. A missing default
 file yields an empty profile set (useful for `providers`, `doctor`, or
@@ -205,10 +222,11 @@ or any credential reference value.
 Resolution order:
 
 - socket: `--socket`, `$AGENTFLOW_SOCKET`, `server.socket`, top-level `socket`,
-  then `<stateDir>/agentflow.sock`
+  then `<stateDir>/runtime/agentflow.sock`, falling back to a short
+  owner-private directory when the state root is too long for a Unix socket
 - state directory: `--state-dir`, `$AGENTFLOW_STATE_DIR`, `server.stateDir`,
-  top-level `stateDir`, then `$XDG_STATE_HOME/agentflow` or
-  `~/.local/state/agentflow`
+  top-level `stateDir`, then `$AGENTFLOW_HOME` or
+  `~/configs/nones/agentflow`
 
 `~` is expanded. The socket must be a short Unix-domain path; the CLI rejects
 paths over 100 bytes. No TCP listener is created by AgentFlow.
@@ -598,3 +616,34 @@ remote service.
 ## License
 
 MIT. See [LICENSE](./LICENSE).
+
+## Model catalogues and mixed-provider pipelines
+
+`agentflow models --profile <id>` queries the active models of a configured
+profile. `agentflow models --all` compares profiles, including the configured
+model and availability of each catalogue. For OpenCode, use the complete
+`provider/model` ID. For Codex, use the model ID exposed by the local Codex
+app-server. Install and authenticate the relevant local runtimes before use.
+
+[The example config](examples/agentflow.config.ts) registers both providers.
+After choosing the exact models from the catalogues, set
+`AGENTFLOW_CODEX_MODEL` and `AGENTFLOW_WORKER_MODEL` for the daemon.
+If the OpenCode service requires Basic auth, give the example the full
+Authorization header through `AGENTFLOW_OPENCODE_AUTH`. The config persists
+only its reference.
+
+```console
+agentflow serve --config examples/agentflow.config.ts
+agentflow run examples/nested-pipeline.ts --config examples/agentflow.config.ts
+```
+
+The [pipeline](examples/nested-pipeline.ts) uses one Codex goal to plan checks,
+runs an OpenCode wave with a goal per worker, then hands the reports to a
+second Codex goal for review. Each run has one provider and its own durable ID.
+
+Trusted TS/JS configs can register provider, strategy, module and handler
+instances. JSON configs can configure profile data, including
+`skillDirectories` and `contextFiles`. Configured paths resolve relative
+to the config file. Script paths resolve relative to the agent's working
+directory. Script settings override inherited defaults. An empty path list
+clears that setting for the agent.

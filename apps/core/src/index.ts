@@ -1,5 +1,5 @@
 export { createEngine, EngineImpl } from "./engine";
-export { serve } from "./server";
+export { serve, serveWithEngine } from "./server";
 export { createClient } from "./client";
 export { AgentFlowError, asAgentFlowError } from "./errors";
 export { newId } from "./ids";
@@ -10,8 +10,36 @@ export {
   requiredArtifactFailure,
 } from "./artifacts";
 export { quotaGroupName, QuotaManager } from "./quota";
-export { Store } from "./store";
-export { validateRunPlan } from "./validation";
+export { Store, SCHEMA_VERSION, canonicalProjectId } from "./store";
+export { validateRunPlan, validateHandlers, handlerKey } from "./validation";
+export {
+  INSPECTION_DEFAULT_LIMIT,
+  INSPECTION_MAX_LIMIT,
+  INSPECTION_PAGE_MAX_BYTES,
+  INSPECTION_SNAPSHOT_VERSION,
+  INSPECTION_VALUE_MAX_BYTES,
+  InspectionReader,
+  STEP_TERMINAL_STATUSES,
+  decodeCursor,
+  encodeCursor,
+  levelOf,
+  redactValue,
+} from "./inspection";
+export type {
+  InspectOptions,
+  InspectionPage,
+  InspectionProject,
+  InspectionSummary,
+  LogRecord,
+  LogsPage,
+  PhaseSummary,
+  ReadLogsOptions,
+  RunHeader,
+  RunListItem,
+  StatusCounts,
+  StepKind,
+  StepSummary,
+} from "./inspection";
 
 export type {
   AgentFlowModule,
@@ -38,8 +66,16 @@ export type {
   LimitsSnapshot,
   MessageSnapshot,
   MessageState,
+  PlanHandler,
+  PlanHandlerContext,
+  PlanHandlerOutput,
+  PlanHandlerStep,
+  PlanStepRef,
+  PlanStepResult,
+  PlanStepStatus,
   Profile,
   ProviderAdapter,
+  ProviderModel,
   QuotaGroupSnapshot,
   QuotaOptions,
   RateLimitInfo,
@@ -82,6 +118,11 @@ export type {
   ModuleToolResult,
 } from "./modules";
 export type {
+  AmendRunArgs,
+  Drainer,
+  DrainOptions,
+  DrainOutcome,
+  DrainReport,
   RpcAction,
   RpcActionArgs,
   RpcErrorPayload,

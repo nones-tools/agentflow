@@ -1,5 +1,5 @@
 import type { RunPlan, Strategy } from "@nones/agentflow-core";
-import { normalizeRunPlan } from "./internal";
+import { fail, isRecord, normalizeRunPlan } from "./internal";
 
 /**
  * Workflow strategy. Its input is already a RunPlan; compilation validates and
@@ -10,6 +10,19 @@ export const workflowStrategy: Strategy = {
   id: "workflow",
   singleAdapter: true,
   compile(input: unknown): RunPlan {
-    return normalizeRunPlan(input);
+    const plan = normalizeRunPlan(input);
+    const payload = plan.metadata?.envelope?.payload;
+    if (
+      isRecord(payload) &&
+      Array.isArray(payload.unsupported) &&
+      payload.unsupported.length > 0
+    ) {
+      fail(
+        "plan",
+        "contains steps the scheduler cannot admit: " +
+          payload.unsupported.join(", "),
+      );
+    }
+    return plan;
   },
 };

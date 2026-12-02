@@ -7,7 +7,21 @@ import type {
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
-const PLAN_FIELDS = ["waves", "profile", "artifacts", "sealed"] as const;
+/**
+ * Stable logical key: `<phase>/<round>/<step>`. This is the inspection and
+ * dependency namespace and is never an engine ID.
+ */
+const STEP_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+const PLAN_FIELDS = [
+  "waves",
+  "profile",
+  "artifacts",
+  "sealed",
+  "scripts",
+  "gates",
+  "metadata",
+] as const;
 const WAVE_FIELDS = ["id", "agents"] as const;
 const AGENT_FIELDS = [
   "id",
@@ -87,6 +101,22 @@ export function expectId(value: unknown, path: string): string {
   return id;
 }
 
+/**
+ * Engine-facing ID: accepted by core `assertId`, so `/` (wave `phase/round`)
+ * and `@` (foreach `item`) are allowed. Control characters and the 256-char
+ * cap still apply.
+ */
+export function expectEngineId(value: unknown, path: string): string {
+  const id = expectString(value, path);
+  if (id.length > 256) {
+    fail(path, "must be at most 256 characters");
+  }
+  if (/[\u0000-\u001f\u007f]/.test(id)) {
+    fail(path, "must not contain control characters");
+  }
+  return id;
+}
+
 export function assertJsonValue(
   value: unknown,
   path: string,
@@ -140,7 +170,7 @@ export function normalizeAgent(value: unknown, path: string): AgentSpec {
   const record = expectRecord(value, path);
   assertOnlyKeys(record, AGENT_FIELDS, path);
 
-  const id = expectId(record.id, `${path}.id`);
+  const id = expectEngineId(record.id, `${path}.id`);
   const prompt = expectString(record.prompt, `${path}.prompt`);
   const cwd = expectString(record.cwd, `${path}.cwd`);
 
@@ -252,7 +282,7 @@ export function normalizeRunPlan(
     const waveRecord = expectRecord(waveValue, wavePath);
     assertOnlyKeys(waveRecord, WAVE_FIELDS, wavePath);
 
-    const id = expectId(waveRecord.id, `${wavePath}.id`);
+    const id = expectEngineId(waveRecord.id, `${wavePath}.id`);
     if (waveIds.has(id)) {
       fail(`${wavePath}.id`, `duplicate wave id "${id}"`);
     }
@@ -299,5 +329,10 @@ export function normalizeRunPlan(
     plan.sealed = record.sealed;
   }
 
+  for (const key of ["scripts", "gates", "metadata"] as const) {
+    if (record[key] !== undefined) {
+      Object.assign(plan, { [key]: cloneJson(record[key], `${path}.${key}`) });
+    }
+  }
   return plan;
 }

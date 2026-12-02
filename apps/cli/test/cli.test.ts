@@ -226,3 +226,226 @@ describe("CLI dispatch", () => {
     expect(stderr.text).toContain("serving on /tmp/agentflow-cli-test.sock");
   });
 });
+
+describe("CLI lifecycle dispatch", () => {
+  const receipt = (kind: string) => ({
+    id: `op_${kind}`,
+    runId: "run_1",
+    kind,
+    actor: "cli",
+    at: 1,
+    duplicate: false,
+  });
+
+  test("pause and stop share the pause operator", async () => {
+    for (const command of ["pause", "stop"]) {
+      const result = await invoke({
+        argv: [command, "run_1"],
+        client: { pauseRun: async () => receipt("pause") },
+      });
+      expect(result.code).toBe(0);
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.action).toBe(command);
+      expect(parsed.receipt.kind).toBe("pause");
+    }
+  });
+
+  test("continue, retry and limit reach the daemon", async () => {
+    const seen: Record<string, unknown[]> = {};
+    const record =
+      (name: string) =>
+      (...args: unknown[]) => {
+        seen[name] = args;
+        return Promise.resolve(receipt(name));
+      };
+    const client = {
+      continueRun: record("continue"),
+      retryRun: record("retry"),
+      limitRun: record("limit"),
+    };
+
+    expect((await invoke({ argv: ["continue", "run_1"], client })).code).toBe(
+      0,
+    );
+    const retry = await invoke({
+      argv: ["retry", "run_1", "--failed"],
+      client,
+    });
+    expect(retry.code).toBe(0);
+    expect(JSON.parse(retry.stdout).selection).toBe("failed");
+    const limit = await invoke({
+      argv: ["limit", "run_1", "--concurrency", "3"],
+      client,
+    });
+    expect(limit.code).toBe(0);
+    expect(JSON.parse(limit.stdout).maxConcurrent).toBe(3);
+
+    // The daemon call keeps the CLI's argument order and never invents a
+    // status filter the client cannot express.
+    expect(seen.retry).toEqual(["run_1"]);
+    expect(seen.limit).toEqual(["run_1", 3]);
+  });
+
+  test("amend previews without --apply and applies with it", async () => {
+    const seen: unknown[][] = [];
+    const client = {
+      amendRun: async (...args: unknown[]) => {
+        seen.push(args);
+        return { ...receipt("amend"), applied: false };
+      },
+    };
+    const preview = await invoke({
+      argv: ["amend", "run_1", "--json", '{"wave":2}'],
+      client,
+    });
+    expect(preview.code).toBe(0);
+    expect(JSON.parse(preview.stdout).applied).toBe(false);
+    expect(seen[0]).toEqual(["run_1", { input: { wave: 2 }, apply: false }]);
+
+    const apply = await invoke({
+      argv: ["amend", "run_1", "--json", '{"wave":2}', "--apply"],
+      client,
+    });
+    expect(apply.code).toBe(0);
+    expect(seen[1]).toEqual(["run_1", { input: { wave: 2 }, apply: true }]);
+
+    const bad = await invoke({ argv: ["amend", "run_1", "--new-run-id", "x"] });
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain("--apply");
+  });
+
+  test("a daemon without operator support is a capability error", async () => {
+    const result = await invoke({ argv: ["pause", "run_1"] });
+    expect(result.code).not.toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("pauseRun");
+  });
+
+  test("retry demands exactly one selection flag", async () => {
+    const client = { retryRun: async () => receipt("retry") };
+    expect((await invoke({ argv: ["retry", "run_1"], client })).code).toBe(2);
+    expect(
+      (await invoke({ argv: ["retry", "run_1", "--failed", "--all"], client }))
+        .code,
+    ).toBe(2);
+  });
+
+  test("shutdown maps a grace timeout to exit code 4", async () => {
+    const complete = await invoke({
+      argv: ["shutdown", "--grace", "2s"],
+      client: {
+        drain: async () => ({
+          outcome: "complete",
+          closed: true,
+          settled: 0,
+          interrupted: 0,
+          graceMs: 2000,
+        }),
+      },
+    });
+    expect(complete.code).toBe(0);
+    expect(JSON.parse(complete.stdout).outcome).toBe("complete");
+
+    const timeout = await invoke({
+      argv: ["shutdown"],
+      client: {
+        drain: async () => ({
+          outcome: "timeout",
+          closed: false,
+          settled: 1,
+          interrupted: 1,
+          graceMs: 0,
+        }),
+      },
+    });
+    expect(timeout.code).toBe(4);
+    expect(JSON.parse(timeout.stdout).outcome).toBe("timeout");
+  });
+
+  test("shutdown rejects a bare duration", async () => {
+    const result = await invoke({ argv: ["shutdown", "--grace", "10"] });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unit");
+  });
+
+  test("inspect reports missing local state without connecting to a daemon", async () => {
+    let connected = false;
+    const result = await invoke({
+      argv: [
+        "inspect",
+        "--state-dir",
+        `/tmp/agentflow-missing-${crypto.randomUUID()}`,
+      ],
+      deps: {
+        connect: async () => {
+          connected = true;
+          return fakeClient();
+        },
+      },
+    });
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("no AgentFlow state database");
+    expect(connected).toBe(false);
+  });
+});
+
+test("models retains the configured default and surfaces active versus unavailable catalogues", async () => {
+  const configWithCatalogues = {
+    profiles: {
+      default: { adapter: "custom", model: "runtime/preferred" },
+      other: { adapter: "offline" },
+      opencode: {
+        adapter: "opencode",
+        settings: { model: { providerID: "runtime", id: "preferred" } },
+      },
+    },
+    defaultProfile: "default",
+    providers: [
+      {
+        id: "custom",
+        async listModels() {
+          return [{ id: "runtime/preferred" }, { id: "runtime/other" }];
+        },
+      },
+      {
+        id: "offline",
+        async listModels() {
+          throw new Error("private provider details");
+        },
+      },
+      {
+        id: "opencode",
+        async listModels() {
+          return [{ id: "runtime/preferred" }];
+        },
+      },
+    ],
+  } as unknown as CliConfig;
+  const deps = { loadConfig: async () => ({ config: configWithCatalogues }) };
+  const preferred = await invoke({ argv: ["models"], deps });
+  expect(preferred.code).toBe(0);
+  expect(JSON.parse(preferred.stdout).profiles[0]).toMatchObject({
+    profile: "default",
+    configuredModel: "runtime/preferred",
+    status: "ok",
+    models: [{ id: "runtime/preferred" }, { id: "runtime/other" }],
+  });
+  const all = await invoke({ argv: ["models", "--all"], deps });
+  expect(all.code).toBe(5);
+  const catalogues = JSON.parse(all.stdout).profiles;
+  expect(
+    catalogues.find((entry: { profile: string }) => entry.profile === "other"),
+  ).toMatchObject({
+    status: "unavailable",
+    models: [],
+  });
+  expect(all.stdout).not.toContain("private provider details");
+  expect(
+    catalogues.find(
+      (entry: { profile: string }) => entry.profile === "opencode",
+    ),
+  ).toMatchObject({
+    profile: "opencode",
+    configuredModel: "runtime/preferred",
+  });
+});

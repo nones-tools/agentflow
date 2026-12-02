@@ -4,6 +4,9 @@ const PREFIXES = {
   agent: "agent",
   turn: "turn",
   message: "msg",
+  op: "op",
+  drain: "drain",
+  attempt: "attempt",
 } as const;
 
 export type IdKind = keyof typeof PREFIXES;

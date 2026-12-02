@@ -1,5 +1,22 @@
 export { createOpenCodeAdapter, OpenCodeAdapter } from "./adapter";
 export {
+  bindHistoryCapability,
+  createProviderHistoryCapability,
+  historyDisabled,
+  historyIntakeEnabled,
+  historyProfile,
+  toHistoryPage,
+  toHistoryRecord,
+} from "./provider-history";
+export type {
+  ProfileHistoryBindingOptions,
+  ProviderHistoryCapability,
+  ProviderHistoryPage,
+  ProviderHistoryPart,
+  ProviderHistoryRecord,
+  ProviderHistorySource,
+} from "./provider-history";
+export {
   OpenCodeAmbiguousAdmissionError,
   OpenCodeConfigError,
   OpenCodeError,
@@ -10,6 +27,7 @@ export {
 } from "./errors";
 export { SseParser, type SseMessage } from "./sse";
 export type {
+  ActiveModel,
   AgentSpec,
   AuthReference,
   AuthReferenceObject,

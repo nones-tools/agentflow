@@ -6,6 +6,7 @@ import type {
   EventsOptions,
   FlowFacade,
   FlowOutputOptions,
+  OperatorOptions,
   RunRequest,
   RunSnapshot,
   SendOptions,
@@ -63,8 +64,16 @@ export function createFlow(
         throw new UsageError("start requires a run request object");
       }
       const resolved: RunRequest = { ...request };
+      const input = request.input;
+      const scriptProfile =
+        input !== null &&
+        typeof input === "object" &&
+        "profile" in input &&
+        typeof input.profile === "string" &&
+        input.profile.length > 0;
       if (
         resolved.profile === undefined &&
+        !scriptProfile &&
         options.defaultProfile !== undefined
       ) {
         resolved.profile = options.defaultProfile;
@@ -211,9 +220,114 @@ export function createFlow(
     async limits(): Promise<unknown> {
       return client.limits();
     },
+
+    async pause(runId: string, options?: OperatorOptions): Promise<unknown> {
+      return operator(
+        client,
+        "pauseRun",
+        runId,
+        options === undefined ? [] : [options],
+      );
+    },
+
+    async continue(runId: string, options?: OperatorOptions): Promise<unknown> {
+      return operator(
+        client,
+        "continueRun",
+        runId,
+        options === undefined ? [] : [options],
+      );
+    },
+
+    async limit(
+      runId: string,
+      maxConcurrent: number,
+      options?: OperatorOptions,
+    ): Promise<unknown> {
+      if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1) {
+        throw new UsageError("limit requires a positive concurrency cap");
+      }
+      return operator(client, "limitRun", runId, [
+        maxConcurrent,
+        ...(options === undefined ? [] : [options]),
+      ]);
+    },
+
+    async retry(runId: string, options?: OperatorOptions): Promise<unknown> {
+      return operator(
+        client,
+        "retryRun",
+        runId,
+        options === undefined ? [] : [options],
+      );
+    },
+
+    async amend(
+      runId: string,
+      amendment: {
+        plan?: unknown;
+        json?: unknown;
+        apply?: boolean;
+        newRunId?: string;
+      },
+    ): Promise<unknown> {
+      const input = amendment.json ?? amendment.plan;
+      if (input === undefined) {
+        throw new UsageError("amend requires a replacement plan");
+      }
+      const payload = {
+        input,
+        ...(amendment.newRunId === undefined
+          ? {}
+          : { newRunId: amendment.newRunId }),
+        ...(amendment.apply === undefined ? {} : { apply: amendment.apply }),
+      };
+      return operator(client, "amendRun", runId, [payload]);
+    },
+
+    async drain(drainOptions: { graceMs?: number } = {}): Promise<unknown> {
+      if (typeof client.drain !== "function") {
+        throw new CliError(
+          "the connected core client does not expose drain()",
+          { code: "RUNTIME" },
+        );
+      }
+      return client.drain(
+        drainOptions.graceMs === undefined
+          ? {}
+          : { graceMs: drainOptions.graceMs },
+      );
+    },
   };
 
   return flow;
+}
+
+/**
+ * Forward one lifecycle call. A client without the operator surface is a
+ * capability gap, reported as a runtime error rather than a silent success.
+ */
+async function operator(
+  client: ClientLike,
+  method: keyof Pick<
+    ClientLike,
+    "pauseRun" | "continueRun" | "limitRun" | "retryRun" | "amendRun"
+  >,
+  runId: string,
+  args: unknown[] = [],
+): Promise<unknown> {
+  const fn = client[method];
+  if (typeof fn !== "function") {
+    throw new CliError(
+      `the connected core client does not expose ${method}()`,
+      { code: "RUNTIME", hint: "start the daemon with the same CLI version" },
+    );
+  }
+  return (fn as (...args: unknown[]) => Promise<unknown>).call(
+    client,
+    runId,
+    ...args,
+  );
 }
 
 const silentWriter: Writer = { write: () => undefined };

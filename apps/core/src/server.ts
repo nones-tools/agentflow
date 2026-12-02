@@ -4,18 +4,24 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Socket, UnixSocketListener } from "bun";
 import { EngineImpl } from "./engine";
 import { AgentFlowError, asAgentFlowError } from "./errors";
 import { isPlainObject } from "./json";
 import { JsonLines, JsonLineWriter } from "./jsonl-socket";
 import {
+  isDrainReadOnlyAction,
   isRpcAction,
+  operatorOptions,
+  parseAmendRunArgs,
+  type DrainOptions,
+  type DrainReport,
   type RpcActionArgs,
   type RpcErrorPayload,
   type RpcRequest,
@@ -44,18 +50,132 @@ interface LockHandle {
   release(): void;
 }
 
+/** Owner-private record of the custom socket a daemon bound for a state dir. */
+interface SocketReceipt extends FileIdentity {
+  path: string;
+}
+
 interface ServerConnection {
   lines: JsonLines;
   writer: JsonLineWriter<ServerConnection>;
   chain: Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
+  /** In-flight request count; zero means the connection is idle. */
+  busy: number;
+  /** Set before any shutdown: close once the current reply is written. */
+  closeAfterChain: boolean;
 }
 
 const DEFAULT_MAX_REQUEST_BYTES = 1_000_000;
 const MAX_SOCKET_PATH_BYTES = 100;
 const LOCK_ATTEMPTS = 8;
 const SOCKET_PROBE_TIMEOUT_MS = 250;
+const SOCKET_RECEIPT_FILE = "socket.receipt";
+
+/**
+ * Shutdown supervisor shared by `close()`, the `drain` RPC and the host
+ * `ServeHandle.drain()`. Exactly one engine shutdown runs; concurrent
+ * requests join it. The caller's reply is flushed before the socket path and
+ * the state-directory lock are released, so a replacement daemon can never
+ * start against a live owner.
+ */
+class ShutdownSupervisor {
+  private report: DrainReport | undefined;
+  private settled: Promise<void> | undefined;
+  /** True once the engine drain has settled. */
+  done = false;
+
+  constructor(
+    private readonly engine: Engine,
+    private readonly sockets: Set<Socket<ServerConnection>>,
+    private readonly defaultGraceMs: number | undefined,
+  ) {}
+
+  /**
+   * Starts or joins the drain. The grace deadline only bounds how long the
+   * engine may take to settle; the engine's own durable summary (including
+   * its recovery reasons) is the report either way.
+   */
+  async drain(graceMs?: number): Promise<DrainReport> {
+    if (this.settled === undefined) {
+      // Keep read-only requests available until the engine settles.
+      for (const live of this.sockets) {
+        const state = live.data;
+        if (state === undefined || state.closed) continue;
+        state.closeAfterChain = true;
+      }
+      // The drain caller's own request is still in flight; shutdown closes it
+      // right after its reply is flushed.
+      this.settled = this.run(graceMs ?? this.defaultGraceMs);
+    }
+    await this.settled;
+    const report = this.report;
+    if (report === undefined) {
+      throw new AgentFlowError("closed", "daemon drain did not settle");
+    }
+    return report;
+  }
+
+  private async run(graceMs: number | undefined): Promise<void> {
+    // The engine owns the durable summary and its grace handling. It is
+    // observed either way so a rejection can never surface as unhandled.
+    const closing = this.engine.drain(graceMs).then(
+      (summary) => summary,
+      () => undefined,
+    );
+    const summary = await closing;
+    if (summary === undefined) {
+      // The engine rejected; a joining caller sees the same failure.
+      throw new AgentFlowError("closed", "daemon drain failed");
+    }
+    this.report = summary;
+    this.done = true;
+    // Idle connections close now. The drain caller is still busy with its own
+    // reply and every other in-flight reply drains first; shutdown then
+    // closes the rest.
+    for (const live of this.sockets) {
+      const state = live.data;
+      if (state !== undefined && state.busy === 0 && state.closeAfterChain) {
+        closeConnection(live, true);
+      }
+    }
+  }
+}
+
+/**
+ * Detect an engine generation that carries the lifecycle operator surface.
+ * Structural detection keeps the listener callable for older engines, which
+ * answer with a `capability` error instead of failing to start.
+ */
+type OperatorKeys =
+  | "pauseRun"
+  | "continueRun"
+  | "limitRun"
+  | "retryRun"
+  | "amendRun"
+  | "operations"
+  | "recovery";
+
+function requireRunOperator(engine: Engine): Engine {
+  const candidate = engine as Partial<Record<OperatorKeys, unknown>>;
+  const present: OperatorKeys[] = [
+    "pauseRun",
+    "continueRun",
+    "limitRun",
+    "retryRun",
+    "amendRun",
+    "operations",
+    "recovery",
+  ];
+  if (present.every((key) => typeof candidate[key] === "function")) {
+    return engine;
+  }
+  throw new AgentFlowError(
+    "capability",
+    "this daemon does not support lifecycle operator actions",
+  );
+}
 
 /**
  * Starts the owner-only Unix socket daemon around a new engine.
@@ -64,6 +184,20 @@ const SOCKET_PROBE_TIMEOUT_MS = 250;
  * lock file for the lifetime of the process.
  */
 export async function serve(options: ServeOptions): Promise<ServeHandle> {
+  return serveWithEngine(options, (options) => new EngineImpl(options));
+}
+
+/**
+ * Binds the owner-only Unix socket listener to a caller-provided engine.
+ *
+ * This is the structural seam used by integration tests and by embedders
+ * that already own an engine. The listener, lock and drain semantics are
+ * identical to `serve`; only the engine is supplied.
+ */
+export async function serveWithEngine(
+  options: ServeOptions,
+  engineFactory: (options: ServeOptions) => Engine | Promise<Engine>,
+): Promise<ServeHandle> {
   if (!isPlainObject(options)) {
     throw new AgentFlowError("validation", "serve options must be an object");
   }
@@ -71,6 +205,12 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
     throw new AgentFlowError(
       "validation",
       "stateDir must be a non-empty string",
+    );
+  }
+  if (graceIsInvalid(options.rpc?.drainGraceMs)) {
+    throw new AgentFlowError(
+      "validation",
+      "rpc.drainGraceMs must be a non-negative number",
     );
   }
 
@@ -104,25 +244,38 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
   let server: UnixSocketListener<ServerConnection> | undefined;
   const sockets = new Set<Socket<ServerConnection>>();
   let closing = false;
+  let closePromise: Promise<void> | undefined;
+  let supervisor: ShutdownSupervisor | undefined;
   let ownedSocket: FileIdentity | undefined;
+  const defaultGraceMs = options.rpc?.drainGraceMs;
+
+  const hostDrain = (options?: DrainOptions): Promise<DrainReport> =>
+    drainWithGrace(options?.graceMs);
 
   const cleanup = async (): Promise<void> => {
     if (closing) return;
     closing = true;
-    for (const socket of sockets) closeConnection(socket);
-    sockets.clear();
     try {
       if (server !== undefined) {
         const current = server;
         server = undefined;
-        current.stop(true);
+        current.stop(false);
       }
+      // In-flight replies are finished and written before the engine is
+      // drained: a request that was already admitted keeps its reply.
+      await flushInFlightReplies();
       if (engine !== undefined) {
-        const current = engine;
-        engine = undefined;
-        await current.close();
+        // One supervisor: the engine drains once whether the host called
+        // `close()`, `drain()` or a client sent the `drain` RPC. A drain that
+        // was already requested is joined, never repeated.
+        await hostDrain();
       }
+      // The socket path and the lock are released only after every reply,
+      // including the drain report, has reached the wire.
+      await closeIdleConnections();
     } finally {
+      for (const socket of sockets) closeConnection(socket);
+      sockets.clear();
       if (ownedSocket !== undefined) {
         removeOwnedSocket(socketPath, ownedSocket);
         ownedSocket = undefined;
@@ -131,17 +284,35 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
     }
   };
 
+  /** Waits until no connection has an admitted request in flight. */
+  async function flushInFlightReplies(): Promise<void> {
+    while (true) {
+      const busy = [...sockets].filter(
+        (socket) => !socket.data.closed && socket.data.busy > 0,
+      );
+      if (busy.length === 0) return;
+      await Promise.all(busy.map((socket) => socket.data.chain));
+    }
+  }
+
+  /** Closes every connection; all replies are already on the wire. */
+  async function closeIdleConnections(): Promise<void> {
+    await flushInFlightReplies();
+    for (const socket of [...sockets]) closeConnection(socket, true);
+  }
+
   try {
     if (customSocket) {
-      // A custom path may be shared with a daemon that uses another stateDir,
-      // so no existing path can be proven stale. Never unlink it.
-      assertCustomSocketAvailable(socketPath);
+      // A custom path may be shared with a daemon that uses another stateDir.
+      // A path is reclaimed only when this state dir's receipt proves that
+      // this state's own daemon bound exactly that inode and it is now stale.
+      await reclaimStaleCustomSocket(options.stateDir, socketPath);
     } else {
       // Holding this state directory's lock is the proof that a default
       // socket left at this path belongs to no live daemon for this state.
       await removeStaleDefaultSocket(socketPath);
     }
-    engine = new EngineImpl(options);
+    engine = await engineFactory(options);
     const runningEngine = engine;
     await runningEngine.ready();
 
@@ -168,6 +339,8 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
             writer: new JsonLineWriter(socket),
             chain: Promise.resolve(),
             closed: false,
+            busy: 0,
+            closeAfterChain: isDraining(),
           };
           sockets.add(socket);
           resetIdleTimeout(socket);
@@ -177,16 +350,39 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
           if (connection.closed) return;
           resetIdleTimeout(socket);
           const withinLimit = connection.lines.receive(chunk, (line) => {
+            connection.busy += 1;
             connection.chain = connection.chain
               .then(() =>
-                handleLine(runningEngine, line, (response) => {
-                  if (connection.closed) return;
-                  resetIdleTimeout(socket);
-                  if (!connection.writer.send(response))
-                    closeConnection(socket);
-                }),
+                handleLine(
+                  runningEngine,
+                  line,
+                  (response) => {
+                    if (connection.closed) return;
+                    resetIdleTimeout(socket);
+                    if (!connection.writer.send(response))
+                      closeConnection(socket);
+                  },
+                  (graceMs) => drainWithGrace(graceMs),
+                  isDraining,
+                ),
               )
-              .catch(() => closeConnection(socket));
+              .then(
+                () => {
+                  connection.busy -= 1;
+                  if (connection.closeAfterChain && connection.busy === 0) {
+                    // A read-only call admitted just before the drain still
+                    // gets its reply; shutdown starts once it has settled.
+                    if (supervisor?.done === true && engine !== undefined) {
+                      closePromise ??= cleanup();
+                      void closePromise.catch(() => {});
+                    }
+                  }
+                },
+                () => {
+                  connection.busy -= 1;
+                  closeConnection(socket);
+                },
+              );
           });
           if (!withinLimit) closeConnection(socket);
         },
@@ -207,6 +403,10 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
     });
     ownedSocket = socketIdentity(socketPath);
     chmodSync(socketPath, 0o600);
+    if (customSocket) {
+      // Publish the reclaimable receipt while the state lock is still held.
+      writeSocketReceipt(options.stateDir, socketPath, ownedSocket);
+    }
   } catch (error) {
     try {
       await cleanup();
@@ -216,27 +416,62 @@ export async function serve(options: ServeOptions): Promise<ServeHandle> {
     throw error;
   }
 
-  let closePromise: Promise<void> | undefined;
   return {
     socketPath,
+    // Host-facing graceful drain: the same single supervisor operation the
+    // `drain` RPC joins, so an embedded host shares the daemon contract.
+    async drain(options: DrainOptions = {}): Promise<DrainReport> {
+      const report = await drainWithGrace(options.graceMs);
+      closePromise ??= cleanup();
+      await closePromise;
+      return report;
+    },
     close(): Promise<void> {
       if (closePromise === undefined) closePromise = cleanup();
       return closePromise;
     },
   };
+
+  function drainWithGrace(graceMs?: number): Promise<DrainReport> {
+    if (supervisor === undefined) {
+      const runningEngine = engine;
+      if (runningEngine === undefined) {
+        return Promise.reject(
+          new AgentFlowError("closed", "daemon is already closed"),
+        );
+      }
+      supervisor = new ShutdownSupervisor(
+        runningEngine,
+        sockets,
+        defaultGraceMs,
+      );
+    }
+    return supervisor.drain(graceMs);
+  }
+
+  /** True once a host or client drain has started. */
+  function isDraining(): boolean {
+    return supervisor !== undefined;
+  }
 }
 
-function closeConnection(socket: Socket<ServerConnection>): void {
+function closeConnection(
+  socket: Socket<ServerConnection>,
+  graceful = false,
+): void {
   if (socket.data.closed) return;
   socket.data.closed = true;
   clearTimeout(socket.data.idleTimer);
-  socket.terminate();
+  if (graceful) socket.end();
+  else socket.terminate();
 }
 
 async function handleLine(
   engine: Engine,
   line: string,
   send: (response: RpcResponse) => void,
+  drain: (graceMs?: number) => Promise<DrainReport>,
+  isDraining: () => boolean,
 ): Promise<void> {
   let request: unknown;
   try {
@@ -257,6 +492,19 @@ async function handleLine(
     send(failure(id, "ipc", `unknown action ${String(request.action)}`));
     return;
   }
+  if (isDraining() && !isDrainReadOnlyAction(request.action)) {
+    // Mutations are refused before any argument validation or engine call;
+    // read-only progress still flows during the grace period.
+    send(
+      failure(
+        id,
+        "closed",
+        `daemon is draining; ${request.action} is not accepted`,
+        { action: request.action, draining: true },
+      ),
+    );
+    return;
+  }
   let args: unknown;
   try {
     args = validateActionArgs(request.action, request.args);
@@ -267,7 +515,7 @@ async function handleLine(
   }
 
   try {
-    const result = await dispatch(engine, request.action, args);
+    const result = await dispatch(engine, request.action, args, drain);
     send({ id, ok: true, result });
   } catch (error) {
     const failureInfo = asAgentFlowError(error);
@@ -293,6 +541,7 @@ async function dispatch(
   engine: Engine,
   action: string,
   args: unknown,
+  drain: (graceMs?: number) => Promise<DrainReport>,
 ): Promise<unknown> {
   switch (action) {
     case "ping":
@@ -343,6 +592,42 @@ async function dispatch(
     case "output": {
       const typed = args as RpcActionArgs["output"];
       return engine.output(typed.id, typed.artifactId);
+    }
+    case "pauseRun": {
+      const typed = args as RpcActionArgs["pauseRun"];
+      const { id, ...options } = typed;
+      return requireRunOperator(engine).pauseRun(id, options);
+    }
+    case "continueRun": {
+      const typed = args as RpcActionArgs["continueRun"];
+      const { id, ...options } = typed;
+      return requireRunOperator(engine).continueRun(id, options);
+    }
+    case "limitRun": {
+      const typed = args as RpcActionArgs["limitRun"];
+      const { id, maxConcurrent, ...options } = typed;
+      return requireRunOperator(engine).limitRun(id, maxConcurrent, options);
+    }
+    case "retryRun": {
+      const typed = args as RpcActionArgs["retryRun"];
+      const { id, ...options } = typed;
+      return requireRunOperator(engine).retryRun(id, options);
+    }
+    case "amendRun": {
+      const typed = args as RpcActionArgs["amendRun"];
+      return requireRunOperator(engine).amendRun(typed.id, typed.amendment);
+    }
+    case "operations":
+      return requireRunOperator(engine).operations(
+        (args as RpcActionArgs["operations"]).id,
+      );
+    case "recovery":
+      return requireRunOperator(engine).recovery(
+        (args as RpcActionArgs["recovery"]).id,
+      );
+    case "drain": {
+      const typed = args as RpcActionArgs["drain"];
+      return drain(typed.graceMs);
     }
     default:
       throw new AgentFlowError("ipc", `action ${action} is not allowed`);
@@ -415,11 +700,62 @@ function validateActionArgs(action: string, args: unknown): unknown {
         id: requireString(object, "id"),
         artifactId: requireString(object, "artifactId"),
       };
+    case "pauseRun":
+    case "continueRun":
+      return {
+        id: requireString(object, "id"),
+        ...operatorOptions(object, action),
+      };
+    case "retryRun": {
+      const steps = object.steps;
+      if (
+        steps !== undefined &&
+        (!Array.isArray(steps) ||
+          steps.some((step) => typeof step !== "string" || step === ""))
+      ) {
+        throw new AgentFlowError(
+          "ipc",
+          "retryRun args.steps must be an array of non-empty strings",
+        );
+      }
+      return {
+        id: requireString(object, "id"),
+        ...operatorOptions(object, action),
+        ...(steps === undefined ? {} : { steps }),
+      };
+    }
+    case "limitRun": {
+      const maxConcurrent = object.maxConcurrent;
+      if (
+        typeof maxConcurrent !== "number" ||
+        !Number.isSafeInteger(maxConcurrent) ||
+        maxConcurrent < 1
+      ) {
+        throw new AgentFlowError(
+          "ipc",
+          "limitRun args.maxConcurrent must be a positive safe integer",
+        );
+      }
+      return {
+        id: requireString(object, "id"),
+        maxConcurrent,
+        ...operatorOptions(object, action),
+      };
+    }
+    case "amendRun":
+      return parseAmendRunArgs({
+        ...object,
+        id: requireString(object, "id"),
+      });
+    case "operations":
+    case "recovery":
+      return { id: requireString(object, "id") };
+    case "drain":
+      return optionalNumber(object, "graceMs");
     default:
       throw new AgentFlowError("ipc", `unknown action ${action}`);
   }
 }
-
 function requireString(object: Record<string, unknown>, key: string): string {
   const value = object[key];
   if (typeof value !== "string" || value === "") {
@@ -453,6 +789,13 @@ function optionalNumber(
     );
   }
   return { [key]: value };
+}
+
+function graceIsInvalid(value: unknown): boolean {
+  return (
+    value !== undefined &&
+    (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+  );
 }
 
 function preparePrivateDirectory(directory: string, label: string): void {
@@ -507,20 +850,21 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
-function assertCustomSocketAvailable(socketPath: string): void {
-  try {
-    lstatSync(socketPath);
-  } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return;
-    throw error;
-  }
-  throw new AgentFlowError(
-    "conflict",
-    `custom socket path is already occupied: ${socketPath}`,
-  );
-}
-
-async function removeStaleDefaultSocket(socketPath: string): Promise<void> {
+/**
+ * Reclaims a custom socket only when this state directory's own receipt proves
+ * the path was bound by this daemon's predecessor for this state.
+ *
+ * Reclaim requires every proof: the receipt is a same-owner 0600 regular file,
+ * records exactly this state dir and this canonical path with the identity
+ * (device/inode) that is still present, the path is a same-owner socket that
+ * refuses connections, and the identity still matches right before unlink.
+ * Any other path — active, foreign, unrecorded, or replaced — is untouched and
+ * rejected exactly like before.
+ */
+async function reclaimStaleCustomSocket(
+  stateDir: string,
+  socketPath: string,
+): Promise<void> {
   let stats: Stats;
   try {
     stats = lstatSync(socketPath);
@@ -528,26 +872,26 @@ async function removeStaleDefaultSocket(socketPath: string): Promise<void> {
     if ((error as { code?: string }).code === "ENOENT") return;
     throw error;
   }
-  if (!stats.isSocket()) {
-    throw new AgentFlowError(
-      "conflict",
-      `socket path exists and is not a socket: ${socketPath}`,
-    );
-  }
+
+  const realStateDir = realpathSync(stateDir);
+  const canonicalPath = resolve(socketPath);
   const uid = currentUid();
-  if (uid !== undefined && stats.uid !== uid) {
-    throw new AgentFlowError(
-      "conflict",
-      `socket path is owned by another user: ${socketPath}`,
-    );
+  if (
+    !stats.isSocket() ||
+    (uid !== undefined && stats.uid !== uid) ||
+    !receiptMatches(
+      realStateDir,
+      canonicalPath,
+      { dev: stats.dev, ino: stats.ino },
+      uid,
+    )
+  ) {
+    throw occupiedCustomSocket(socketPath);
   }
 
   const identity: FileIdentity = { dev: stats.dev, ino: stats.ino };
   if (await socketAcceptsConnections(socketPath)) {
-    throw new AgentFlowError(
-      "conflict",
-      `socket path is already in use: ${socketPath}`,
-    );
+    throw occupiedCustomSocket(socketPath);
   }
 
   let current: Stats;
@@ -557,21 +901,106 @@ async function removeStaleDefaultSocket(socketPath: string): Promise<void> {
     if ((error as { code?: string }).code === "ENOENT") return;
     throw error;
   }
+  // Re-check the identity immediately before unlink so a socket that was
+  // replaced while probing is never removed.
   if (
     !current.isSocket() ||
+    (uid !== undefined && current.uid !== uid) ||
     current.dev !== identity.dev ||
     current.ino !== identity.ino
   ) {
-    throw new AgentFlowError(
-      "conflict",
-      `socket path changed while checking it: ${socketPath}`,
-    );
+    throw occupiedCustomSocket(socketPath);
   }
 
   try {
     unlinkSync(socketPath);
   } catch (error) {
     if ((error as { code?: string }).code !== "ENOENT") throw error;
+  }
+}
+
+function occupiedCustomSocket(socketPath: string): AgentFlowError {
+  return new AgentFlowError(
+    "conflict",
+    `custom socket path is already occupied: ${socketPath}`,
+  );
+}
+
+function socketReceiptPath(stateDir: string): string {
+  return join(stateDir, SOCKET_RECEIPT_FILE);
+}
+
+/**
+ * True only when the receipt belongs to this state directory and records the
+ * exact canonical socket path and the exact device/inode observed now. The
+ * receipt must itself be a same-owner 0600 regular file.
+ */
+function receiptMatches(
+  realStateDir: string,
+  canonicalPath: string,
+  identity: FileIdentity,
+  uid: number | undefined,
+): boolean {
+  const path = socketReceiptPath(realStateDir);
+  try {
+    const stats = lstatSync(path);
+    if (
+      !stats.isFile() ||
+      (stats.mode & 0o7777) !== 0o600 ||
+      (uid !== undefined && stats.uid !== uid)
+    ) {
+      return false;
+    }
+    const record: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!isPlainObject(record)) return false;
+    return (
+      record.stateDir === realStateDir &&
+      record.socketPath === canonicalPath &&
+      record.dev === identity.dev &&
+      record.ino === identity.ino
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Atomically publishes this daemon's receipt for its custom socket. */
+function writeSocketReceipt(
+  stateDir: string,
+  socketPath: string,
+  identity: FileIdentity,
+): void {
+  const path = socketReceiptPath(stateDir);
+  const tempPath = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  let tempCreated = false;
+  try {
+    writeFileSync(
+      tempPath,
+      `${JSON.stringify({
+        stateDir: realpathSync(stateDir),
+        socketPath: resolve(socketPath),
+        dev: identity.dev,
+        ino: identity.ino,
+      })}\n`,
+      { encoding: "utf8", mode: 0o600, flag: "wx" },
+    );
+    tempCreated = true;
+    // A hard link never replaces an existing receipt; a leftover receipt from
+    // a predecessor is replaced only once startup proved it stale.
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    linkSync(tempPath, path);
+  } finally {
+    if (tempCreated) {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // Another process may have removed our temporary name.
+      }
+    }
   }
 }
 
@@ -622,10 +1051,69 @@ function removeOwnedSocket(socketPath: string, identity: FileIdentity): void {
     if (!stats.isSocket()) return;
     const uid = currentUid();
     if (uid !== undefined && stats.uid !== uid) return;
+    // Only the socket this process bound is removed; a replaced path is left.
     if (stats.dev !== identity.dev || stats.ino !== identity.ino) return;
     unlinkSync(socketPath);
   } catch {
     // Already gone or no longer removable; never touch an unverified path.
+  }
+}
+
+async function removeStaleDefaultSocket(socketPath: string): Promise<void> {
+  let stats: Stats;
+  try {
+    stats = lstatSync(socketPath);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return;
+    throw error;
+  }
+  if (!stats.isSocket()) {
+    throw new AgentFlowError(
+      "conflict",
+      `socket path exists and is not a socket: ${socketPath}`,
+    );
+  }
+  const uid = currentUid();
+  if (uid !== undefined && stats.uid !== uid) {
+    throw new AgentFlowError(
+      "conflict",
+      `socket path is owned by another user: ${socketPath}`,
+    );
+  }
+
+  // Holding this state directory's lock proves the socket belongs to no live
+  // daemon, so an accepting socket here is a foreign process, not ours.
+  if (await socketAcceptsConnections(socketPath)) {
+    throw new AgentFlowError(
+      "conflict",
+      `socket path is already in use: ${socketPath}`,
+    );
+  }
+
+  const identity: FileIdentity = { dev: stats.dev, ino: stats.ino };
+  let current: Stats;
+  try {
+    current = lstatSync(socketPath);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return;
+    throw error;
+  }
+  // Never unlink a socket that was replaced while it was being probed.
+  if (
+    !current.isSocket() ||
+    current.dev !== identity.dev ||
+    current.ino !== identity.ino
+  ) {
+    throw new AgentFlowError(
+      "conflict",
+      `socket path changed while checking it: ${socketPath}`,
+    );
+  }
+
+  try {
+    unlinkSync(socketPath);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
   }
 }
 

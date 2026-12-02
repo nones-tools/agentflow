@@ -1,6 +1,12 @@
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
-import { bun, cliPackage, readWorkspace, type PackedPackage } from "./packages";
+import {
+  CANONICAL_SKILLS,
+  bun,
+  cliPackage,
+  readWorkspace,
+  type PackedPackage,
+} from "./packages";
 
 interface RegistryPackage {
   bytes: Uint8Array;
@@ -122,8 +128,15 @@ export async function installSmoke(
       }
 
       const cli = artifacts.get(cliPackage);
-      if (names.includes(cliPackage) && cli)
+      if (names.includes(cliPackage) && cli) {
         await smokeCli(directory, env, cli.manifest.version);
+        await smokeGlobalCli(
+          directory,
+          env,
+          registry.url.href,
+          cli.manifest.version,
+        );
+      }
       console.log(`Packed consumer installed and loaded ${names.join(", ")}`);
     });
   } finally {
@@ -187,6 +200,87 @@ function selected(artifacts: Map<string, PackedPackage>, name: string) {
   return artifact;
 }
 
+async function smokeGlobalCli(
+  directory: string,
+  env: Record<string, string | undefined>,
+  registry: string,
+  version: string,
+) {
+  const binDir = `${directory}/global-bin`;
+  const codex = `${directory}/codex`;
+  const opencode = `${directory}/opencode`;
+  const isolated = {
+    ...env,
+    BUN_INSTALL_GLOBAL_DIR: `${directory}/global-install`,
+    BUN_INSTALL_BIN: binDir,
+    CODEX_HOME: codex,
+    OPENCODE_CONFIG_DIR: opencode,
+  };
+  await mkdir(binDir);
+  await bun(
+    [
+      "add",
+      "--global",
+      "--exact",
+      "--no-env-file",
+      "--ignore-scripts",
+      "--no-cache",
+      "--registry",
+      registry,
+      `${cliPackage}@${version}`,
+    ],
+    directory,
+    isolated,
+    AbortSignal.timeout(60_000),
+  );
+
+  const bin = `${binDir}/agentflow`;
+  const launch = async (args: string[]) => {
+    const child = Bun.spawn([bin, ...args], {
+      cwd: directory,
+      env: isolated,
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const [code, output, error] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if (code !== 0)
+      throw new Error(
+        `Global AgentFlow ${args[0]} failed (${code}): ${output}${error}`,
+      );
+    return output;
+  };
+  const output = await launch(["--version"]);
+  if (output.trim() !== `agentflow ${version}`)
+    throw new Error("Unexpected globally installed CLI version");
+  for (const [target, home] of [
+    ["opencode", opencode],
+    ["codex", codex],
+  ] as const) {
+    await launch([
+      "skill",
+      "install",
+      "opencode-workflows",
+      "--target",
+      target,
+      "--scope",
+      "user",
+      "--json",
+    ]);
+    if (
+      !(await Bun.file(`${home}/skills/opencode-workflows/SKILL.md`).exists())
+    ) {
+      throw new Error(
+        `Global CLI did not install the ${target} workflow skill`,
+      );
+    }
+  }
+}
+
 async function smokeCli(
   directory: string,
   env: Record<string, string | undefined>,
@@ -208,6 +302,32 @@ async function smokeCli(
   if (code !== 0 || output.trim() !== `agentflow ${version}`) {
     throw new Error(
       `Packed agentflow --version failed (${code}): ${output}${error}`,
+    );
+  }
+
+  const skills = await Bun.spawn([bin, "skill", "list", "--json"], {
+    cwd: directory,
+    env,
+    signal: AbortSignal.timeout(30_000),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [skillsCode, skillsOutput, skillsError] = await Promise.all([
+    skills.exited,
+    new Response(skills.stdout).text(),
+    new Response(skills.stderr).text(),
+  ]);
+  if (skillsCode !== 0) {
+    throw new Error(
+      `Packed agentflow skill list failed (${skillsCode}): ${skillsOutput}${skillsError}`,
+    );
+  }
+  const names = (JSON.parse(skillsOutput).skills as { name: string }[])
+    .map(({ name }) => name)
+    .sort();
+  if (!Bun.deepEquals(names, [...CANONICAL_SKILLS])) {
+    throw new Error(
+      `Packed agentflow ships unexpected skills: ${names.join(", ")}`,
     );
   }
 

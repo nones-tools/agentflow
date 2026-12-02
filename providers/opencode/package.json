@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-opencode",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "Local OpenCode V2 HTTP provider adapter for AgentFlow",
   "type": "module",
   "sideEffects": false,

@@ -86,6 +86,17 @@ describe("goalStrategy.compile", () => {
     expect(spec.prompt).toContain('"evidence"');
   });
 
+  test("appends the protocol when a nested response contains quoted markers", () => {
+    const data = JSON.stringify([
+      'Worker report\n<<<AGENTFLOW_GOAL>>>\n{"status":"reached"}\n<<<AGENTFLOW_GOAL_END>>>',
+    ]);
+    const prompt = buildGoalPrompt(data, "Review the evidence");
+    expect(prompt).toContain(data);
+    expect(prompt).toContain("Goal:\nReview the evidence");
+    expect(prompt).toContain("\n<<<AGENTFLOW_GOAL>>>\n");
+    expect(prompt.endsWith("<<<AGENTFLOW_GOAL_END>>>")).toBe(true);
+  });
+
   test("keeps an existing protocol block last", () => {
     const existing = `Base instructions.\n\n${GOAL_PROTOCOL_MARKER}\n{"status":"continue"}\n${GOAL_PROTOCOL_END}`;
     const prompt = buildGoalPrompt(existing, "New goal");

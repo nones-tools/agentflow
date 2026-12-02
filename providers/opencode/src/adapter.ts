@@ -13,6 +13,7 @@ import {
   OpenCodeHttpError,
   OpenCodeRateLimitError,
   OpenCodeTimeoutError,
+  OpenCodeTransportError,
 } from "./errors";
 import { HttpClient, combineSignals, type HttpResult } from "./http";
 import {
@@ -21,6 +22,7 @@ import {
   classifyRateLimit,
   combineAssistantText,
   errorMessage,
+  extractActiveCatalogue,
   extractMessages,
   extractModelListing,
   extractSession,
@@ -46,8 +48,15 @@ import {
   type NormalizedEvent,
   type TerminalInfo,
 } from "./normalize";
+import { bindHistoryCapability } from "./provider-history";
 import { SseParser, type SseMessage } from "./sse";
+import {
+  parseTranscriptPage,
+  type TranscriptPage,
+  type TranscriptPageRequest,
+} from "./transcript";
 import type {
+  ActiveModel,
   AgentSpec,
   CancelRequest,
   ModelRef,
@@ -526,14 +535,11 @@ export class OpenCodeAdapter implements ProviderAdapter {
       base.configuredModel = modelToString(configuredModel);
     }
 
-    const params = new URLSearchParams();
-    if (directory) params.set("location[directory]", directory);
-    const query = params.toString();
     let response: HttpResult;
     try {
       response = await this.request(connection, {
         method: "GET",
-        path: `/api/model${query ? `?${query}` : ""}`,
+        path: this.modelCataloguePath(directory),
       });
     } catch (error) {
       base.limitations.push(`Endpoint unreachable: ${errorMessage(error)}`);
@@ -608,6 +614,110 @@ export class OpenCodeAdapter implements ProviderAdapter {
       base.ok = configuredModel !== undefined;
     }
     return base;
+  }
+
+  /**
+   * List the models the connected local endpoint currently exposes.
+   *
+   * Resolution reuses the same authenticated connection as the rest of the
+   * adapter, so the catalogue reflects only providers this endpoint has
+   * configured or authenticated. Providers explicitly advertised as
+   * unconnected or as public inventory are excluded and never returned.
+   *
+   * Failure reporting is deliberate: an unreachable endpoint, an HTTP rejection
+   * (including 401/403) or an unrecognised catalogue throws. A verified,
+   * authenticated catalogue with no active models resolves to an empty array.
+   * This lets callers tell a concrete error from a true empty catalogue.
+   */
+  async listModels(profile: Profile): Promise<readonly ActiveModel[]> {
+    const connection = await resolveConnection(profile, this.options);
+    const directory = resolveDirectory(profile, this.options);
+    let response: HttpResult;
+    try {
+      response = await this.request(connection, {
+        method: "GET",
+        path: this.modelCataloguePath(directory),
+      });
+    } catch (error) {
+      throw new OpenCodeTransportError(
+        `OpenCode model catalogue is unreachable: ${errorMessage(error)}`,
+        { cause: error },
+      );
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new OpenCodeHttpError(
+        `OpenCode rejected authentication for the model catalogue with HTTP ${response.status}; no active models can be listed.`,
+        response.status,
+        response.body,
+      );
+    }
+    if (!response.ok) {
+      throw new OpenCodeHttpError(
+        this.httpMessage(response, "GET /api/model"),
+        response.status,
+        response.body,
+      );
+    }
+
+    const catalogue = extractActiveCatalogue(response.body);
+    if (catalogue.shape !== "known") {
+      throw new OpenCodeConfigError(
+        "The /api/model response shape was not recognised; active model listing requires an explicit catalogue.",
+      );
+    }
+
+    const defaultModel = catalogue.defaultModel;
+    const models: ActiveModel[] = [];
+    for (const provider of catalogue.providers) {
+      for (const option of provider.models) {
+        const isDefault = option.default === true || option.id === defaultModel;
+        models.push({
+          id: option.id,
+          ...(option.label ? { label: option.label } : {}),
+          provider: provider.id,
+          ...(option.description ? { description: option.description } : {}),
+          ...(isDefault ? { default: true } : {}),
+          ...(option.reasoningEfforts
+            ? { reasoningEfforts: option.reasoningEfforts }
+            : {}),
+        });
+      }
+    }
+    return models;
+  }
+
+  createHistory(profile: Profile) {
+    return bindHistoryCapability(this, profile, { options: this.options });
+  }
+
+  /**
+   * Optional read-only history slice. It uses only the already-supported
+   * `GET /api/session/{id}/message` contract and never submits a prompt.
+   * Pagination metadata is reported when the endpoint returns it; otherwise the
+   * page status says so and callers must not follow a cursor.
+   */
+  async inspectTranscript(
+    profile: Profile,
+    sessionId: string,
+    request: TranscriptPageRequest & { signal?: AbortSignal } = {},
+  ): Promise<TranscriptPage> {
+    const connection = await resolveConnection(profile, this.options);
+    const params = new URLSearchParams();
+    if (request.cursor !== undefined) params.set("cursor", request.cursor);
+    if (request.limit !== undefined)
+      params.set("limit", String(Math.floor(request.limit)));
+    const query = params.toString();
+    const response = await this.request(connection, {
+      method: "GET",
+      path: `/api/session/${encodeURIComponent(sessionId)}/message${query ? `?${query}` : ""}`,
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+    });
+    const capturedAt = this.now();
+    if (!response.ok) {
+      throw this.httpError(response, `GET message ${sessionId}`, false);
+    }
+    return parseTranscriptPage(response.body, request, capturedAt);
   }
 
   private async awaitConcreteModel(
@@ -899,6 +1009,14 @@ export class OpenCodeAdapter implements ProviderAdapter {
     options: Parameters<HttpClient["request"]>[1],
   ) {
     return this.http.request(connection, options);
+  }
+
+  /** The shared `/api/model` path, with the optional location query. */
+  private modelCataloguePath(directory: string | undefined): string {
+    const params = new URLSearchParams();
+    if (directory) params.set("location[directory]", directory);
+    const query = params.toString();
+    return `/api/model${query ? `?${query}` : ""}`;
   }
 
   private extractReceipt(body: unknown): string | undefined {

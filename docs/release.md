@@ -1,6 +1,6 @@
 # AgentFlow releases
 
-Each Bun workspace owns its npm package version. Bump the target workspace's `package.json` when releasing it. Bun packs `workspace:^` dependencies as caret ranges based on their checked-out versions. The [package map](../README.md) lists the seven package names.
+Each Bun workspace owns its npm package version. Bump the target workspace's `package.json` when releasing it. Bun packs `workspace:^` dependencies as caret ranges based on their checked-out versions. See the [package map](../README.md) for all workspace names.
 
 The workflows follow the separate verification, npm and GitHub release jobs in `nones-mcp`. [Reference verify run](https://github.com/nones-tools/nones-mcp/actions/runs/45843945510), [reference npm release](https://github.com/nones-tools/nones-mcp/actions/runs/45841542324).
 
@@ -43,7 +43,7 @@ The command is idempotent. An existing release gets its assets replaced with `--
 
 ## npm Trusted Publisher
 
-For the first release, core and OpenCode can be prepared independently. Release core before Beads and the three strategies that depend on it. Release the CLI after its dependencies are available.
+Core, OpenCode and Codex can be published independently. Release core before Beads and the three strategies that depend on it. Release the CLI after its dependencies are available.
 
 The npm step uses GitHub OIDC. Configure the selected package's Trusted Publisher on npm for owner `nones-tools`, repository `agentflow`, and workflow `release.yml`. Allow direct npm publishing for that connection and use a GitHub-hosted runner. The OIDC step uses npm CLI for publication and provenance; no npm token or secret fallback is configured. Local development, package preparation, artifact verification and GitHub release automation use Bun. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/)
 

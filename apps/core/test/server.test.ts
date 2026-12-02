@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -93,6 +94,13 @@ async function closeQuietly(handle: ServeHandle | undefined): Promise<void> {
 }
 
 async function makeAbandonedSocket(socketPath: string): Promise<void> {
+  await spawnAbandonedSocket(socketPath);
+}
+
+/** Leaves a SIGKILLed listener behind and reports the inode it bound. */
+async function spawnAbandonedSocket(
+  socketPath: string,
+): Promise<{ ino: number }> {
   const script = `
     Bun.listen({ unix: ${JSON.stringify(socketPath)}, socket: { data() {} } });
   `;
@@ -108,10 +116,24 @@ async function makeAbandonedSocket(socketPath: string): Promise<void> {
       }
       await Bun.sleep(10);
     }
+    return { ino: lstatSync(socketPath).ino };
   } finally {
     child.kill("SIGKILL");
     await child.exited;
   }
+}
+
+function writeReceipt(
+  stateDir: string,
+  socketPath: string,
+  dev: number,
+  ino: number,
+): void {
+  writeFileSync(
+    join(stateDir, "socket.receipt"),
+    `${JSON.stringify({ stateDir: realpathSync(stateDir), socketPath, dev, ino })}\n`,
+    { mode: 0o600 },
+  );
 }
 
 afterEach(() => {
@@ -317,6 +339,139 @@ describe("serve socket ownership", () => {
       expect(await ping(handle.socketPath)).toMatchObject({ ok: true });
     } finally {
       await closeQuietly(handle);
+    }
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("a stale custom socket with a matching receipt is reclaimed", async () => {
+    const root = makeRoot();
+    const stateDir = makePrivateDir(join(root, "state"));
+    const parent = makePrivateDir(join(root, "capsule"));
+    const socketPath = join(parent, "custom.sock");
+
+    const abandoned = await spawnAbandonedSocket(socketPath);
+    const abandonedStats = lstatSync(socketPath);
+    writeReceipt(stateDir, socketPath, abandonedStats.dev, abandoned.ino);
+
+    const handle = await serve({ ...optionsFor(stateDir), socketPath });
+    try {
+      expect(await ping(handle.socketPath)).toMatchObject({ ok: true });
+      // The new daemon published its own receipt for the socket it bound.
+      const receipt = JSON.parse(
+        readFileSync(join(stateDir, "socket.receipt"), "utf8"),
+      );
+      const bound = lstatSync(socketPath);
+      expect(receipt).toMatchObject({
+        stateDir: realpathSync(stateDir),
+        socketPath,
+        dev: bound.dev,
+        ino: bound.ino,
+      });
+    } finally {
+      await closeQuietly(handle);
+    }
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("a SIGKILLed custom daemon restarts from its own receipt", async () => {
+    const root = makeRoot();
+    const stateDir = makePrivateDir(join(root, "state"));
+    const parent = makePrivateDir(join(root, "capsule"));
+    const socketPath = join(parent, "custom.sock");
+    const script = `
+      const { serve } = await import(${JSON.stringify(
+        join(import.meta.dir, "..", "src", "server.ts"),
+      )});
+      await serve({
+        stateDir: ${JSON.stringify(stateDir)},
+        socketPath: ${JSON.stringify(socketPath)},
+        profiles: [], adapters: [], strategies: [],
+      });
+    `;
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      const receiptPath = join(stateDir, "socket.receipt");
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(receiptPath)) {
+        if (Date.now() > deadline) {
+          throw new Error("child daemon did not publish its receipt");
+        }
+        await Bun.sleep(10);
+      }
+      expect(await ping(socketPath)).toMatchObject({ ok: true });
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+    expect(lstatSync(socketPath).isSocket()).toBe(true);
+
+    const handle = await serve({ ...optionsFor(stateDir), socketPath });
+    try {
+      expect(await ping(handle.socketPath)).toMatchObject({ ok: true });
+    } finally {
+      await closeQuietly(handle);
+    }
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("a stale custom socket is not reclaimed for a different state dir", async () => {
+    const root = makeRoot();
+    const ownerState = makePrivateDir(join(root, "owner"));
+    const otherState = makePrivateDir(join(root, "other"));
+    const parent = makePrivateDir(join(root, "capsule"));
+    const socketPath = join(parent, "custom.sock");
+
+    const abandoned = await spawnAbandonedSocket(socketPath);
+    const stats = lstatSync(socketPath);
+    // Only the state dir differs from the recorded owner.
+    writeReceipt(otherState, socketPath, stats.dev, abandoned.ino);
+
+    try {
+      await expect(
+        serve({ ...optionsFor(ownerState), socketPath }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(lstatSync(socketPath).ino).toBe(abandoned.ino);
+      expect(existsSync(join(ownerState, "socket.receipt"))).toBe(false);
+    } finally {
+      unlinkSync(socketPath);
+    }
+  });
+
+  test("a stale custom socket with a wrong identity in the receipt is untouched", async () => {
+    const root = makeRoot();
+    const stateDir = makePrivateDir(join(root, "state"));
+    const parent = makePrivateDir(join(root, "capsule"));
+    const socketPath = join(parent, "custom.sock");
+
+    const abandoned = await spawnAbandonedSocket(socketPath);
+    const stats = lstatSync(socketPath);
+    writeReceipt(stateDir, socketPath, stats.dev, abandoned.ino + 1);
+
+    await expect(
+      serve({ ...optionsFor(stateDir), socketPath }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(lstatSync(socketPath).ino).toBe(abandoned.ino);
+  });
+
+  test("a live custom socket with a matching receipt stays active", async () => {
+    const root = makeRoot();
+    const stateDir = makePrivateDir(join(root, "state"));
+    const parent = makePrivateDir(join(root, "capsule"));
+    const socketPath = join(parent, "custom.sock");
+
+    const first = await serve({ ...optionsFor(stateDir), socketPath });
+    try {
+      const { ino } = lstatSync(socketPath);
+      await expect(
+        serve({ ...optionsFor(stateDir), socketPath }),
+      ).rejects.toMatchObject({ code: "locked" });
+      expect(lstatSync(socketPath).ino).toBe(ino);
+      expect(await ping(socketPath)).toMatchObject({ ok: true });
+    } finally {
+      await closeQuietly(first);
     }
     expect(existsSync(socketPath)).toBe(false);
   });

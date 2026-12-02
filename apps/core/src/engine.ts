@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
   prepareArtifact,
@@ -7,7 +7,9 @@ import {
   stagedValueJson,
 } from "./artifacts";
 import { AgentFlowError, asAgentFlowError } from "./errors";
+import { configureSession } from "./session-configuration";
 import { newId } from "./ids";
+import { HistoryStore, readProviderHistory } from "./history";
 import {
   assertSerializable,
   fromJson,
@@ -22,25 +24,53 @@ import {
   type ModuleBroker,
 } from "./modules";
 import { QuotaManager, quotaGroupName } from "./quota";
-import { Store, type QuotaRateLimitResult } from "./store";
+import {
+  Store,
+  canonicalProjectId,
+  planStepRowToResult,
+  type QuotaRateLimitResult,
+} from "./store";
+import type { PlanStepRow } from "./store";
 import type {
   AgentResultSnapshot,
   AgentSpec,
+  AmendPreview,
+  AmendRunRequest,
   AppendRequest,
   ArtifactDeclaration,
   ArtifactOutput,
+  ContinueRunOptions,
+  DrainSummary,
   Engine,
   EngineEvent,
   EngineOptions,
   EventOptions,
+  LimitRunOptions,
   LimitsSnapshot,
   MessageSnapshot,
   MessageState,
+  OperationReceipt,
+  OperatorActionKind,
+  PauseRunOptions,
+  PlanDiffEntry,
+  PlanHandler,
+  PlanHandlerContext,
+  PlanHandlerOutput,
+  PlanHandlerStep,
+  PlanPhaseDescriptor,
+  PlanStepDescriptor,
+  PlanStepRef,
+  PlanStepResult,
+  PlanStrategyEnvelope,
   Profile,
   ProviderAdapter,
   RateLimitInfo,
+  RecoveryItem,
   ResumeOptions,
+  RetryCandidate,
+  RetryRunOptions,
   RunPlan,
+  RunPlanMetadata,
   RunRequest,
   RunSnapshot,
   RunStatus,
@@ -53,10 +83,13 @@ import type {
   WaveStatus,
 } from "./types";
 import {
+  handlerKey,
   validateAdapters,
+  validateHandlers,
   validateProfiles,
   validateRunPlan,
   validateStrategies,
+  type ValidatedPlan,
 } from "./validation";
 
 const TERMINAL_RUN: ReadonlySet<RunStatus> = new Set([
@@ -65,12 +98,450 @@ const TERMINAL_RUN: ReadonlySet<RunStatus> = new Set([
   "cancelled",
 ]);
 
+/** Default drain grace when `drain()` is called without an argument. */
+const DEFAULT_DRAIN_GRACE_MS = 5_000;
+const DRAIN_OUTCOME_UNKNOWN =
+  "drain exceeded its grace period; outcome unknown";
+const DRAIN_PAUSED_RUN = "daemon drain timed out with in-flight work";
+
+/** Default actor recorded on operator actions that do not name one. */
+const OPERATOR_ACTOR = "operator";
+
+/** Normalized operator options shared by every operator action. */
+interface OperatorOptions {
+  actor: string;
+  reason?: string;
+  actionId?: string;
+}
+
+/** Outcome of waiting for one run+quota turn slot before admission. */
+interface WaitOutcome {
+  ok: boolean;
+  reason?: "stopped" | "cancelled" | "exhausted" | "missing";
+}
+
 const TERMINAL_WAVE: ReadonlySet<WaveStatus> = new Set([
   "completed",
   "failed",
   "blocked",
   "cancelled",
 ]);
+
+/** Highest plan metadata version this build writes. */
+const PLAN_METADATA_VERSION = 1;
+
+/**
+ * Domain-separated SHA-256 over JSON. Used for plan and step-semantics digests;
+ * it is only compared, so the exact algorithm is not a wire contract.
+ */
+function digest(kind: string, value: unknown): string {
+  return new Bun.CryptoHasher("sha256")
+    .update(`${kind}\u0000${toJson(value)}`)
+    .digest("hex");
+}
+
+function optionalString<T extends object>(
+  value: T,
+  key: string,
+  fallback?: string,
+): string | undefined {
+  const raw = (value as Record<string, unknown>)[key];
+  return typeof raw === "string" && raw !== "" ? raw : fallback;
+}
+
+/** SHA-256 hex of exact bytes; the only digest a script snapshot may report. */
+const SCRIPT_DIGEST_SHAPE = /^[0-9a-f]{64}$/u;
+
+/**
+ * Validate optional script provenance. It is caller-supplied data about the
+ * script that issued the start, so a malformed value is rejected instead of
+ * being stored as if it were authoritative. Absent stays absent: embedded
+ * clients and legacy scripts keep working unchanged.
+ */
+function resolveScriptProvenance(request: RunRequest): {
+  scriptDigest?: string;
+  invocationId?: string;
+} {
+  const raw = request as unknown as Record<string, unknown>;
+  const scriptDigest = raw.scriptDigest;
+  if (scriptDigest !== undefined) {
+    if (
+      typeof scriptDigest !== "string" ||
+      !SCRIPT_DIGEST_SHAPE.test(scriptDigest)
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        "request.scriptDigest must be a lowercase SHA-256 hex digest",
+      );
+    }
+  }
+  const invocationId = raw.invocationId;
+  if (invocationId !== undefined) {
+    if (
+      typeof invocationId !== "string" ||
+      invocationId.trim() === "" ||
+      invocationId.length > 256 ||
+      /[\u0000-\u001f\u007f]/u.test(invocationId)
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        "request.invocationId must be a non-empty string of at most 256 characters without control characters",
+      );
+    }
+  }
+  return {
+    ...(scriptDigest === undefined ? {} : { scriptDigest }),
+    ...(invocationId === undefined ? {} : { invocationId }),
+  };
+}
+
+/**
+ * Adapter-neutral plan metadata persisted with every run. A strategy may embed
+ * `plan.metadata` (phases, rounds, steps and its own envelope) once types.ts
+ * carries it; otherwise the default wave barrier synthesizes one phase per wave
+ * and one agent step per agent. Nothing here is interpreted by the scheduler.
+ */
+function derivePlanMetadata(
+  plan: RunPlan,
+  strategy: Strategy,
+): RunPlanMetadata {
+  const raw = plan as unknown as { metadata?: unknown };
+  if (isPlainObject(raw.metadata)) {
+    const meta = raw.metadata as Partial<RunPlanMetadata>;
+    if (
+      Array.isArray(meta.phases) &&
+      Array.isArray(meta.steps) &&
+      meta.phases.every(
+        (phase) => isPlainObject(phase) && typeof phase.id === "string",
+      ) &&
+      meta.steps.every(
+        (step) => isPlainObject(step) && typeof step.id === "string",
+      )
+    ) {
+      return {
+        version:
+          typeof meta.version === "number"
+            ? meta.version
+            : PLAN_METADATA_VERSION,
+        phases: meta.phases.map((phase, index) => ({
+          id: phase.id,
+          index: typeof phase.index === "number" ? phase.index : index,
+          ...(typeof phase.name === "string" ? { name: phase.name } : {}),
+          mode:
+            phase.mode === "sequence" || phase.mode === "parallel"
+              ? phase.mode
+              : "wave",
+          waveIds: Array.isArray(phase.waveIds)
+            ? phase.waveIds.filter((id): id is string => typeof id === "string")
+            : [],
+        })),
+        rounds: Array.isArray(meta.rounds)
+          ? meta.rounds.filter(
+              (round) =>
+                isPlainObject(round) && typeof round.phaseId === "string",
+            )
+          : [],
+        steps: meta.steps.map((step) => ({
+          id: step.id,
+          phaseId: step.phaseId,
+          waveId: step.waveId,
+          kind:
+            step.kind === "script" || step.kind === "gate"
+              ? step.kind
+              : "agent",
+          ...(step.profile === undefined ? {} : { profile: step.profile }),
+          ...(step.model === undefined ? {} : { model: step.model }),
+        })),
+        ...(isPlainObject(meta.envelope) && typeof meta.envelope.id === "string"
+          ? {
+              envelope: {
+                id: meta.envelope.id,
+                version:
+                  typeof meta.envelope.version === "number"
+                    ? meta.envelope.version
+                    : 1,
+                ...(meta.envelope.payload === undefined
+                  ? {}
+                  : { payload: meta.envelope.payload }),
+              } satisfies PlanStrategyEnvelope,
+            }
+          : {}),
+      };
+    }
+  }
+
+  const phases: PlanPhaseDescriptor[] = [];
+  const steps: PlanStepDescriptor[] = [];
+  for (const [index, wave] of plan.waves.entries()) {
+    const phaseId = wave.id;
+    phases.push({
+      id: phaseId,
+      index,
+      name: wave.id,
+      mode: "wave",
+      waveIds: [wave.id],
+    });
+    for (const spec of wave.agents) {
+      steps.push({
+        id: spec.id,
+        phaseId,
+        waveId: wave.id,
+        kind: "agent",
+        ...(spec.profile === undefined ? {} : { profile: spec.profile }),
+        ...(spec.model === undefined ? {} : { model: spec.model }),
+      });
+    }
+  }
+  return {
+    version: PLAN_METADATA_VERSION,
+    phases,
+    rounds: [],
+    steps,
+    envelope: {
+      id: strategy.id,
+      version: 1,
+      payload: { barrier: "wave" },
+    },
+  };
+}
+
+/**
+ * Semantics of one step that must match before a retained result is reused.
+ * Model is deliberately excluded for pending work only: an amendment may
+ * retarget a pending step's model, but completed results keep their original.
+ */
+function stepSemantics(spec: AgentSpec, profileId: string): string {
+  return digest("step-semantics", {
+    prompt: spec.prompt,
+    cwd: spec.cwd,
+    profile: profileId,
+    strategy: spec.strategy ?? null,
+    input: spec.strategyInput ?? null,
+  });
+}
+
+/** Stable step coordinates used by the plan, results and dependencies. */
+function stepKey(waveId: string, stepId: string): string {
+  return `${waveId}/${stepId}`;
+}
+
+/** Bounded, JSON-safe handler data. Handlers cannot smuggle unbounded values. */
+const PLAN_STEP_DATA_MAX_BYTES = 64 * 1024;
+
+/** One declared non-agent step resolved against the trusted registry. */
+interface BoundStep {
+  waveId: string;
+  step: PlanHandlerStep;
+  handler: PlanHandler;
+  dependsOn: PlanStepRef[];
+  cwd: string;
+}
+
+/**
+ * Registry handler name and registered version of one declared step. A plan
+ * without an explicit `handlerVersion` resolves the only registered revision of
+ * that name; an ambiguous or missing name is rejected, never guessed.
+ */
+function bindHandler(
+  registry: ReadonlyMap<string, PlanHandler[]>,
+  step: PlanHandlerStep,
+): { handler: PlanHandler; version: string } {
+  const candidates = registry.get(step.handler) ?? [];
+  const compatible = candidates.filter((entry) => entry.kind === step.kind);
+  if (step.handlerVersion !== undefined) {
+    const exact = compatible.find(
+      (entry) => entry.version === step.handlerVersion,
+    );
+    if (exact === undefined) {
+      throw new AgentFlowError(
+        "validation",
+        `plan.${step.kind}s ${step.id}: no trusted ${step.kind} handler ${step.handler}@${step.handlerVersion} is registered`,
+      );
+    }
+    return { handler: exact, version: exact.version };
+  }
+  if (compatible.length === 0) {
+    throw new AgentFlowError(
+      "validation",
+      `plan.${step.kind}s ${step.id}: no trusted ${step.kind} handler named ${step.handler} is registered`,
+    );
+  }
+  if (compatible.length > 1) {
+    throw new AgentFlowError(
+      "validation",
+      `plan.${step.kind}s ${step.id}: handler ${step.handler} has several registered versions; the plan must pin handlerVersion`,
+    );
+  }
+  const only = compatible[0] as PlanHandler;
+  return { handler: only, version: only.version };
+}
+
+/**
+ * Bind every declared non-agent step before admission. Graph errors are fatal;
+ * an unregistered handler is reported as a blocker so a persisted plan stays
+ * readable while the run waits for the handler instead of dropping the step.
+ */
+function bindPlanSteps(
+  plan: ValidatedPlan,
+  planMeta: RunPlanMetadata,
+  registry: ReadonlyMap<string, PlanHandler[]>,
+): { steps: BoundStep[]; blockers: string[] } {
+  const waveOrder = new Map(plan.waves.map((wave, index) => [wave.id, index]));
+  const declared = [...plan.scripts, ...plan.gates];
+  const declaredByKey = new Map<string, PlanHandlerStep>();
+  for (const step of declared) {
+    const key = stepKey(step.waveId, step.id);
+    if (declaredByKey.has(key)) {
+      throw new AgentFlowError("validation", `duplicate plan step ${key}`);
+    }
+    declaredByKey.set(key, step);
+  }
+  const graphVisits = new Set<string>();
+  const graphResolved = new Set<string>();
+  function visit(step: PlanHandlerStep): void {
+    const key = stepKey(step.waveId, step.id);
+    if (graphResolved.has(key)) return;
+    if (graphVisits.has(key))
+      throw new AgentFlowError("validation", `cycle at plan step ${key}`);
+    graphVisits.add(key);
+    for (const ref of step.dependsOn ?? []) {
+      const row = declaredByKey.get(stepKey(ref.waveId, ref.id));
+      if (row !== undefined) visit(row);
+    }
+    graphVisits.delete(key);
+    graphResolved.add(key);
+  }
+  for (const step of declared) visit(step);
+
+  const blockers: string[] = [];
+  const bound: BoundStep[] = [];
+  for (const step of declared) {
+    const waveId = step.waveId;
+    let handler: PlanHandler;
+    let version: string;
+    try {
+      const match = bindHandler(registry, step);
+      handler = match.handler;
+      version = match.version;
+    } catch (error) {
+      if (error instanceof AgentFlowError && error.code === "validation") {
+        blockers.push(error.message);
+        continue;
+      }
+      throw error;
+    }
+    const meta = planMeta.steps.find(
+      (descriptor) =>
+        descriptor.kind === step.kind &&
+        descriptor.waveId === waveId &&
+        descriptor.stepId === step.id,
+    );
+    const dependsOn = (step.dependsOn ?? []).map((ref) => {
+      const key = stepKey(ref.waveId, ref.id);
+      if (!waveOrder.has(ref.waveId)) {
+        throw new AgentFlowError(
+          "validation",
+          `plan.${step.kind}s ${step.id}: dependency ${key} names an unknown wave`,
+        );
+      }
+      const parent = declaredByKey.get(key);
+      const parentIndex = waveOrder.get(ref.waveId)!;
+      const childIndex = waveOrder.get(waveId)!;
+      if (
+        parentIndex > childIndex ||
+        (parent === undefined && parentIndex === childIndex)
+      ) {
+        throw new AgentFlowError(
+          "validation",
+          `plan step ${step.id} cannot depend on ${key} before its admission`,
+        );
+      }
+      if (
+        parent === undefined &&
+        !plan.waves[parentIndex]?.agents.some((agent) => agent.id === ref.id)
+      ) {
+        throw new AgentFlowError(
+          "validation",
+          `plan step ${step.id} has unknown dependency ${key}`,
+        );
+      }
+      return { waveId: ref.waveId, id: ref.id };
+    });
+    const cwd = step.cwd ?? meta?.cwd ?? process.cwd();
+    bound.push({
+      waveId,
+      step: { ...step, handlerVersion: version },
+      handler,
+      dependsOn,
+      cwd,
+    });
+  }
+  return { steps: bound, blockers };
+}
+
+/**
+ * Accept only the documented handler result shape. A gate that reports
+ * `succeeded` without a verdict defaults to passed; anything else is rejected
+ * instead of being guessed, so a malformed verdict can never silently pass.
+ */
+function normalizeHandlerOutput(
+  output: Record<string, unknown>,
+  kind: "script" | "gate",
+): {
+  status: "succeeded" | "failed";
+  passed?: boolean;
+  data?: unknown;
+  reason?: string;
+} {
+  if (output.status !== "succeeded" && output.status !== "failed") {
+    throw new AgentFlowError(
+      "validation",
+      `a ${kind} handler must return status succeeded or failed`,
+    );
+  }
+  if (output.passed !== undefined && typeof output.passed !== "boolean") {
+    throw new AgentFlowError(
+      "validation",
+      `a ${kind} handler returned a non-boolean passed verdict`,
+    );
+  }
+  if (output.reason !== undefined && typeof output.reason !== "string") {
+    throw new AgentFlowError(
+      "validation",
+      `a ${kind} handler returned a non-string reason`,
+    );
+  }
+  if (output.artifacts !== undefined) {
+    throw new AgentFlowError(
+      "validation",
+      `a ${kind} handler cannot produce artifacts in this engine version`,
+    );
+  }
+  if (output.data !== undefined) {
+    try {
+      assertSerializable(output.data, "handler.data");
+    } catch (error) {
+      throw new AgentFlowError(
+        "validation",
+        `a ${kind} handler returned data that cannot be persisted: ${(error as Error).message}`,
+      );
+    }
+  }
+  const passed =
+    kind === "gate"
+      ? ((output.passed as boolean | undefined) ?? true)
+      : undefined;
+  const status =
+    kind === "gate" && passed === false
+      ? "failed"
+      : (output.status as "succeeded" | "failed");
+  return {
+    status,
+    passed,
+    ...(output.data === undefined ? {} : { data: output.data }),
+    ...(output.reason === undefined ? {} : { reason: output.reason as string }),
+  };
+}
 
 interface ResolvedAgent {
   spec: AgentSpec;
@@ -89,6 +560,54 @@ export function createEngine(options: EngineOptions): Engine {
   return new EngineImpl(options);
 }
 
+/**
+ * Validate optional named-run/project metadata and derive the canonical project
+ * identity. `projectDir` is normalized; `projectId` defaults to its canonical
+ * form and may be supplied explicitly by callers that own their own identity.
+ */
+function resolveRunMetadata(request: RunRequest): {
+  name?: string;
+  projectId?: string;
+  projectDir?: string;
+} {
+  if (request.name !== undefined) {
+    if (typeof request.name !== "string" || request.name.trim() === "") {
+      throw new AgentFlowError(
+        "validation",
+        "request.name must be a non-empty string",
+      );
+    }
+  }
+  let projectDir: string | undefined;
+  if (request.projectDir !== undefined) {
+    if (
+      typeof request.projectDir !== "string" ||
+      request.projectDir.trim() === ""
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        "request.projectDir must be a non-empty string",
+      );
+    }
+    projectDir = canonicalProjectId(request.projectDir);
+  }
+  let projectId: string | undefined;
+  if (request.projectId !== undefined) {
+    if (
+      typeof request.projectId !== "string" ||
+      request.projectId.trim() === ""
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        "request.projectId must be a non-empty string",
+      );
+    }
+    projectId = request.projectId;
+  }
+  projectId ??= projectDir === undefined ? undefined : projectDir;
+  return { name: request.name, projectId, projectDir };
+}
+
 export class EngineImpl implements Engine {
   private readonly store: Store;
   private readonly quota: QuotaManager;
@@ -98,10 +617,13 @@ export class EngineImpl implements Engine {
   private readonly strategies: Map<string, Strategy>;
   private readonly modules: ModuleBroker;
   private readonly moduleCallLimit?: number;
+  /** Trusted handlers by exact name, then by registered version. */
+  private readonly handlers: Map<string, PlanHandler[]>;
   private readonly verifiers: Record<
     string,
     (evidence: unknown) => boolean | Promise<boolean>
   >;
+  private readonly artifactRoot: string;
   private readonly readyPromise: Promise<void>;
 
   private closed = false;
@@ -111,7 +633,13 @@ export class EngineImpl implements Engine {
   private readonly schedulers = new Map<string, Promise<void>>();
   private readonly pendingSchedules = new Set<string>();
   private readonly executingAgents = new Set<string>();
+  private readonly executingSteps = new Set<string>();
   private readonly drainingMessages = new Set<string>();
+
+  /** Instance identity stamped into durable event provenance. */
+  private readonly generation: number = Date.now();
+  private drainPromise?: Promise<DrainSummary>;
+  private drainSummary?: DrainSummary;
 
   constructor(options: EngineOptions) {
     if (!isPlainObject(options)) {
@@ -144,6 +672,14 @@ export class EngineImpl implements Engine {
     const adapters = validateAdapters(options.adapters);
     const strategies = validateStrategies(options.strategies);
     this.modules = createModuleBroker(options.modules);
+    const handlers = validateHandlers(options.handlers);
+    const registry = new Map<string, PlanHandler[]>();
+    for (const handler of handlers) {
+      const versions = registry.get(handler.name) ?? [];
+      versions.push(handler);
+      registry.set(handler.name, versions);
+    }
+    this.handlers = registry;
     if (options.moduleCallLimit !== undefined) {
       if (
         typeof options.moduleCallLimit !== "number" ||
@@ -181,7 +717,9 @@ export class EngineImpl implements Engine {
     this.verifiers = options.verifiers ?? {};
 
     const root = join(options.stateDir, "state.db");
+    this.artifactRoot = join(options.stateDir, "artifacts");
     this.store = new Store(root);
+    this.store.generation = this.generation;
     try {
       chmodSync(root, 0o600);
     } catch {
@@ -223,6 +761,8 @@ export class EngineImpl implements Engine {
     } catch (error) {
       throw new AgentFlowError("validation", (error as Error).message);
     }
+    const { name, projectId, projectDir } = resolveRunMetadata(request);
+    const provenance = resolveScriptProvenance(request);
     const strategy = this.strategies.get(request.strategy);
     if (strategy === undefined) {
       throw new AgentFlowError(
@@ -242,6 +782,17 @@ export class EngineImpl implements Engine {
     }
     const plan = validateRunPlan(rawPlan);
     const runProfile = this.profileFor(request.profile ?? plan.profile);
+    const planMeta = derivePlanMetadata(plan, strategy);
+    const binding = bindPlanSteps(plan, planMeta, this.handlers);
+    if (binding.blockers.length > 0) {
+      throw new AgentFlowError("validation", binding.blockers.join(", "));
+    }
+    const planDigest = digest("plan", plan);
+    const phaseByWave = new Map(
+      planMeta.steps
+        .filter((step) => step.waveId !== undefined)
+        .map((step) => [step.waveId as string, step.phaseId]),
+    );
 
     const runId =
       request.id === undefined ? newId("run") : validateRunId(request.id);
@@ -268,6 +819,14 @@ export class EngineImpl implements Engine {
         sealed: plan.sealed,
         status: "idle",
         createdAt: now,
+        ...(name === undefined ? {} : { name }),
+        ...(projectId === undefined ? {} : { projectId }),
+        ...(projectDir === undefined ? {} : { projectDir }),
+        planDigest,
+        ...(optionalString(request, "createdBy") === undefined
+          ? {}
+          : { createdBy: optionalString(request, "createdBy") as string }),
+        ...provenance,
       });
       let index = 0;
       for (const wave of plan.waves) {
@@ -276,6 +835,7 @@ export class EngineImpl implements Engine {
           index,
           status: "pending",
           createdAt: now,
+          phaseId: phaseByWave.get(wave.id),
         });
         index += 1;
         for (const spec of wave.agents) {
@@ -300,15 +860,38 @@ export class EngineImpl implements Engine {
                 : toJson(spec.strategyInput),
             status: "pending",
             createdAt: now,
+            stepKey: spec.id,
+            stepKind: "agent",
+            semanticsDigest: stepSemantics(spec, match.profileId),
           });
         }
       }
       for (const artifact of plan.artifacts) {
         this.store.insertArtifact(runId, artifact, now);
       }
+      for (const entry of binding.steps) {
+        this.store.insertPlanStep(runId, {
+          waveId: entry.waveId,
+          stepId: entry.step.id,
+          kind: entry.step.kind,
+          handler: entry.step.handler,
+          handlerVersion: entry.step.handlerVersion as string,
+          cwd: entry.cwd,
+          dependsOn: entry.dependsOn,
+          attemptId: newId("attempt"),
+          startedAt: now,
+        });
+      }
+      this.store.insertPlanMeta(runId, {
+        revision: 0,
+        digest: planDigest,
+        meta: planMeta,
+        at: now,
+      });
       this.store.emit({
         runId,
         type: "run.created",
+        origin: { daemon: this.generation },
         data: {
           strategy: strategy.id,
           profile: runProfile.id,
@@ -316,6 +899,10 @@ export class EngineImpl implements Engine {
           sealed: plan.sealed,
           waves: plan.waves.length,
           agents: resolved.length,
+          scripts: plan.scripts.length,
+          gates: plan.gates.length,
+          // Provenance values only: no script source, path or credentials.
+          ...provenance,
         },
       });
     });
@@ -878,20 +1465,626 @@ export class EngineImpl implements Engine {
     return this.quota.limits();
   }
 
+  // -------------------------------------------------------- operator actions
+
+  async pauseRun(
+    id: string,
+    options: PauseRunOptions = {},
+  ): Promise<OperationReceipt> {
+    await this.readyPromise;
+    this.ensureOpen();
+    const { actor, reason, actionId } = this.actionOptions(options);
+    const run = this.requireRun(id);
+    if (run.status === "cancelled" || run.status === "completed") {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} is ${run.status} and cannot be stopped`,
+      );
+    }
+    const existing =
+      actionId === undefined ? undefined : this.store.getOperationRow(actionId);
+    if (existing !== undefined) {
+      return operationReceipt(existing, true, run.id);
+    }
+    const effectiveId: string = actionId ?? newId("op");
+    const already = run.stopped === 1;
+    if (!already) {
+      this.persistOperatorAction(
+        run.id,
+        effectiveId,
+        "pause",
+        actor,
+        reason,
+        { stopped: false },
+        { stopped: true },
+        () => {
+          this.store.updateRun(run.id, {
+            stopped: 1,
+            updated_at: Date.now(),
+          });
+          this.store.emit({
+            runId: run.id,
+            type: "run.stopped",
+            data: { reason: reason ?? "operator_pause" },
+          });
+        },
+      );
+    }
+    const receipt = this.requireOperation(effectiveId, run.id);
+    return { ...receipt, duplicate: already };
+  }
+
+  async continueRun(
+    id: string,
+    options: ContinueRunOptions = {},
+  ): Promise<OperationReceipt> {
+    await this.readyPromise;
+    this.ensureOpen();
+    const { actor, reason, actionId } = this.actionOptions(options);
+    const run = this.requireRun(id);
+    if (run.status === "cancelled" || run.status === "completed") {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} is ${run.status} and cannot continue`,
+      );
+    }
+    const existing =
+      actionId === undefined ? undefined : this.store.getOperationRow(actionId);
+    if (existing !== undefined) {
+      return operationReceipt(existing, true, run.id);
+    }
+    const effectiveId: string = actionId ?? newId("op");
+    const wasStopped = run.stopped === 1;
+    const now = Date.now();
+    this.persistOperatorAction(
+      run.id,
+      effectiveId,
+      "continue",
+      actor,
+      reason,
+      { stopped: wasStopped },
+      { stopped: false },
+      () => {
+        const waves = this.store.getWaveRows(run.id);
+        const interrupted = this.store
+          .getAgentRows(run.id)
+          .filter(
+            (agent) =>
+              agent.status === "interrupted" || agent.status === "paused",
+          );
+        this.store.updateRun(run.id, {
+          stopped: 0,
+          status: "running",
+          error: null,
+          updated_at: now,
+        });
+        this.store.emit({
+          runId: run.id,
+          type: "run.continued",
+          data: {
+            ...(wasStopped ? { resumedAfterStop: true } : {}),
+            readySteps: interrupted.map((agent) => agent.id),
+          },
+        });
+      },
+    );
+    void this.drainQueuedMessages(run.id);
+    this.scheduleRun(run.id);
+    void this.clearQuotaIfExhausted(run.id);
+    const receipt = this.requireOperation(effectiveId, run.id);
+    return receipt;
+  }
+
+  async limitRun(
+    id: string,
+    maxConcurrent: number,
+    options: LimitRunOptions = {},
+  ): Promise<OperationReceipt> {
+    await this.readyPromise;
+    this.ensureOpen();
+    if (
+      typeof maxConcurrent !== "number" ||
+      !Number.isSafeInteger(maxConcurrent) ||
+      maxConcurrent < 1
+    ) {
+      throw new AgentFlowError(
+        "validation",
+        "maxConcurrent must be a positive safe integer",
+      );
+    }
+    const { actor, reason, actionId } = this.actionOptions(options);
+    const run = this.requireRun(id);
+    if (TERMINAL_RUN.has(run.status)) {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} is ${run.status} and cannot be limited`,
+      );
+    }
+    const existing =
+      actionId === undefined ? undefined : this.store.getOperationRow(actionId);
+    if (existing !== undefined) {
+      return operationReceipt(existing, true, run.id);
+    }
+    const effectiveId: string = actionId ?? newId("op");
+    const already = run.max_concurrent === maxConcurrent;
+    if (!already) {
+      this.persistOperatorAction(
+        run.id,
+        effectiveId,
+        "limit",
+        actor,
+        reason,
+        { maxConcurrent: run.max_concurrent },
+        { maxConcurrent },
+        () => {
+          this.store.updateRun(run.id, {
+            max_concurrent: maxConcurrent,
+            updated_at: Date.now(),
+          });
+          this.store.emit({
+            runId: run.id,
+            type: "run.limited",
+            data: { maxConcurrent, previous: run.max_concurrent },
+          });
+        },
+      );
+    }
+    const receipt = this.requireOperation(effectiveId, run.id);
+    return { ...receipt, duplicate: already };
+  }
+
+  async retryRun(
+    id: string,
+    options: RetryRunOptions = {},
+  ): Promise<OperationReceipt> {
+    await this.readyPromise;
+    this.ensureOpen();
+    const { actor, reason, actionId } = this.actionOptions(options);
+    const run = this.requireRun(id);
+    if (run.status === "cancelled") {
+      throw new AgentFlowError("conflict", `run ${id} is cancelled`);
+    }
+    const selected =
+      options.steps === undefined
+        ? undefined
+        : new Set(
+            options.steps.filter(
+              (step): step is string => typeof step === "string",
+            ),
+          );
+    const existing =
+      actionId === undefined ? undefined : this.store.getOperationRow(actionId);
+    if (existing !== undefined) {
+      return operationReceipt(existing, true, run.id);
+    }
+    const effectiveId: string = actionId ?? newId("op");
+    const candidates = this.retryCandidates(run.id).filter(
+      (candidate) => selected === undefined || selected.has(candidate.agentId),
+    );
+    const blocked = candidates.filter((candidate) => !candidate.eligible);
+    if (blocked.length > 0) {
+      throw new AgentFlowError(
+        "interrupted",
+        `unknown outcome for ${blocked.map((entry) => entry.agentId).join(", ")}; the affected step must be resolved before retry`,
+        { blockers: blocked },
+      );
+    }
+    const eligible = candidates.filter((candidate) => candidate.eligible);
+    if (eligible.length === 0) {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} has no failed step eligible for retry`,
+        { candidates },
+      );
+    }
+    const now = Date.now();
+    this.persistOperatorAction(
+      run.id,
+      effectiveId,
+      "retry",
+      actor,
+      reason,
+      { failed: eligible.map((entry) => entry.agentId) },
+      { failed: eligible.map((entry) => entry.agentId) },
+      () => {
+        for (const candidate of eligible) {
+          this.store.updateAgent(run.id, candidate.agentId, {
+            status: "pending",
+            error: null,
+            blocker: null,
+            started_at: null,
+            finished_at: null,
+          });
+          // The wave holding the failure reopens so the scheduler can run it.
+          this.reopenWave(run.id, candidate.waveId);
+          this.store.emit({
+            runId: run.id,
+            waveId: candidate.waveId,
+            agentId: candidate.agentId,
+            type: "agent.retry_scheduled",
+            data: { base: candidate.kind },
+          });
+        }
+        this.store.updateRun(run.id, {
+          stopped: 0,
+          status: "running",
+          error: null,
+          updated_at: now,
+        });
+        this.store.emit({
+          runId: run.id,
+          type: "run.retried",
+          data: { steps: eligible.map((entry) => entry.agentId) },
+        });
+      },
+    );
+    this.scheduleRun(run.id);
+    return this.requireOperation(effectiveId, run.id);
+  }
+
+  async amendRun(id: string, request: AmendRunRequest): Promise<AmendPreview> {
+    await this.readyPromise;
+    this.ensureOpen();
+    if (!isPlainObject(request) || request.input === undefined) {
+      throw new AgentFlowError(
+        "validation",
+        "amend request.input must be a plan",
+      );
+    }
+    const run = this.requireRun(id);
+    if (run.status === "cancelled") {
+      throw new AgentFlowError("conflict", `run ${id} is cancelled`);
+    }
+    if (run.successor_id !== null) {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} already has successor ${run.successor_id}`,
+      );
+    }
+    const strategyId = optionalString(request, "strategy") ?? run.strategy;
+    const strategy = this.strategies.get(strategyId);
+    if (strategy === undefined) {
+      throw new AgentFlowError(
+        "validation",
+        `strategy ${strategyId} is not registered`,
+      );
+    }
+    const plan = validateRunPlan(strategy.compile(request.input));
+    const meta = derivePlanMetadata(plan, strategy);
+    const planDigest = digest("plan", plan);
+    const diff = this.diffPlan(run.id, plan, meta);
+    const reusable = this.retainedResults(run.id, plan, meta);
+    const reused = reusable.map((entry) => entry.agentId);
+    const invalidated = diff
+      .filter(
+        (entry) =>
+          entry.change !== "added" &&
+          entry.change !== "removed" &&
+          !entry.keep &&
+          entry.scope === "agent",
+      )
+      .map((entry) => entry.id);
+    const revision = this.store.listPlanMetaRows(run.id).length + 1;
+    const apply = request.apply === true;
+    if (!apply) {
+      return {
+        runId: run.id,
+        revision,
+        applied: false,
+        diff,
+        reused,
+        invalidated,
+      };
+    }
+
+    const { actor, reason, actionId } = this.actionOptions(request);
+    const duplicate =
+      actionId !== undefined &&
+      this.store.getOperationRow(actionId) !== undefined;
+    if (duplicate) {
+      const receipt = this.store.getOperationRow(actionId as string) as {
+        new_json: string | null;
+      };
+      const newValue = fromJson<{ successorId?: string } | null>(
+        receipt.new_json,
+        null,
+      );
+      return {
+        runId: run.id,
+        revision,
+        applied: true,
+        ...(newValue?.successorId === undefined
+          ? {}
+          : { successorId: newValue.successorId }),
+        diff,
+        reused,
+        invalidated,
+      };
+    }
+
+    const effectiveId: string = actionId ?? newId("op");
+    const successorId =
+      request.newRunId === undefined
+        ? newId("run")
+        : validateRunId(request.newRunId);
+    if (this.store.hasRun(successorId)) {
+      throw new AgentFlowError("conflict", `run ${successorId} already exists`);
+    }
+    const runProfile =
+      run.profile_json === null
+        ? this.profileFor()
+        : fromJson<Profile>(run.profile_json, this.profileFor());
+    const resolved: ResolvedAgent[] = [];
+    for (const wave of plan.waves) {
+      for (const spec of wave.agents) {
+        resolved.push(this.resolveAgent(spec, runProfile, strategy));
+      }
+    }
+    const reusableById = new Map(
+      reusable.map((entry) => [entry.agentId, entry]),
+    );
+    const now = Date.now();
+    this.store.tx(() => {
+      this.store.insertRun({
+        id: successorId,
+        strategy: strategy.id,
+        requestJson: toJson({ ...request, input: plan, apply: true }),
+        profileId: runProfile.id,
+        profileJson: toJson(runProfile),
+        adapter: runProfile.adapter,
+        sealed: plan.sealed === true,
+        status: "idle",
+        createdAt: now,
+        ...(run.name === null ? {} : { name: run.name }),
+        ...(run.project_id === null ? {} : { projectId: run.project_id }),
+        ...(run.project_dir === null ? {} : { projectDir: run.project_dir }),
+        ...(run.max_concurrent === null
+          ? {}
+          : { maxConcurrent: run.max_concurrent }),
+        predecessorId: run.id,
+        planDigest,
+        createdBy: actor,
+      });
+      let index = 0;
+      for (const wave of plan.waves) {
+        this.store.insertWave(successorId, {
+          id: wave.id,
+          index,
+          status: "pending",
+          createdAt: now,
+          phaseId: meta.steps.find((step) => step.waveId === wave.id)?.phaseId,
+        });
+        index += 1;
+        for (const spec of wave.agents) {
+          const match = resolved.find((entry) => entry.spec.id === spec.id);
+          if (match === undefined) continue;
+          const carried = reusableById.get(spec.id);
+          this.store.insertAgent(successorId, {
+            id: spec.id,
+            waveId: wave.id,
+            specJson: toJson(spec),
+            profileId: match.profileId,
+            profileJson: toJson(match.profile),
+            adapter: match.adapter,
+            strategy: match.strategy.id,
+            strategyInputJson:
+              spec.strategyInput === undefined
+                ? undefined
+                : toJson(spec.strategyInput),
+            status: carried === undefined ? "pending" : "succeeded",
+            createdAt: now,
+            stepKey: spec.id,
+            stepKind: "agent",
+            semanticsDigest: stepSemantics(spec, match.profileId),
+          });
+          if (carried !== undefined) {
+            this.store.updateAgent(successorId, spec.id, {
+              session_id: carried.sessionId,
+              turns: carried.turns,
+              result_json: carried.resultJson,
+              finished_at: now,
+              reused_from: carried.sourceRunId,
+              reused_revision: carried.sourceRevision,
+            });
+            this.store.emit({
+              runId: successorId,
+              waveId: wave.id,
+              agentId: spec.id,
+              type: "agent.result_reused",
+              origin: { daemon: this.generation, actionId: effectiveId },
+              data: { fromRun: carried.sourceRunId },
+            });
+          }
+        }
+      }
+      for (const artifact of plan.artifacts ?? []) {
+        this.store.insertArtifact(successorId, artifact, now);
+      }
+      this.store.insertPlanMeta(successorId, {
+        revision,
+        digest: planDigest,
+        sourceRunId: run.id,
+        meta,
+        at: now,
+      });
+      this.store.updateRun(run.id, {
+        successor_id: successorId,
+        stopped: 1,
+        updated_at: now,
+      });
+      this.store.emit({
+        runId: run.id,
+        type: "run.superseded",
+        origin: { daemon: this.generation, actionId: effectiveId },
+        data: { successorId },
+      });
+      this.store.insertOperation({
+        id: effectiveId,
+        runId: run.id,
+        kind: "amend",
+        actor,
+        ...(reason === undefined ? {} : { reason }),
+        oldValue: { digest: run.plan_digest, revision: revision - 1 },
+        newValue: { successorId, digest: planDigest, revision },
+        at: now,
+      });
+      this.store.emit({
+        runId: successorId,
+        type: "run.created",
+        origin: { daemon: this.generation, actionId: effectiveId, revision },
+        data: {
+          strategy: strategy.id,
+          profile: runProfile.id,
+          adapter: runProfile.adapter,
+          sealed: plan.sealed === true,
+          waves: plan.waves.length,
+          agents: resolved.length,
+          predecessorId: run.id,
+          revision,
+        },
+      });
+    });
+    this.scheduleRun(successorId);
+    return {
+      runId: run.id,
+      revision,
+      applied: true,
+      successorId,
+      diff,
+      reused,
+      invalidated,
+    };
+  }
+
+  operations(id: string): OperationReceipt[] {
+    this.ensureOpen();
+    this.requireRun(id);
+    return this.store
+      .listOperationRows(id)
+      .map((row) => operationReceipt(row, false, id));
+  }
+
+  recovery(id: string): RecoveryItem[] {
+    this.ensureOpen();
+    this.requireRun(id);
+    return this.store.listRecoveryItems(id);
+  }
+
+  plan(id: string): RunPlanMetadata | undefined {
+    this.ensureOpen();
+    this.requireRun(id);
+    const rows = this.store.listPlanMetaRows(id);
+    const last = rows[rows.length - 1];
+    if (last === undefined) return undefined;
+    return fromJson<RunPlanMetadata | undefined>(last.meta_json, undefined);
+  }
+
+  steps(id: string): PlanStepResult[] {
+    this.ensureOpen();
+    this.requireRun(id);
+    return this.store.listPlanStepRowsForRun(id);
+  }
+
+  async drain(graceMs?: number): Promise<DrainSummary> {
+    if (this.drainPromise !== undefined) return this.drainPromise;
+    const grace =
+      graceMs === undefined
+        ? DEFAULT_DRAIN_GRACE_MS
+        : Math.max(0, Math.floor(graceMs));
+    this.drainPromise = this.runDrain(grace);
+    return this.drainPromise;
+  }
+
+  /**
+   * Idempotent shutdown. Closing is the same bounded drain, so a process exit,
+   * a signal and an explicit `drain()` share one code path and one summary.
+   */
+  async close(): Promise<void> {
+    if (this.drainPromise !== undefined) {
+      await this.drainPromise;
+      return;
+    }
+    await this.drain();
+  }
+
+  private draining(): boolean {
+    return this.drainPromise !== undefined;
+  }
+
+  private async runDrain(graceMs: number): Promise<DrainSummary> {
+    const startedAt = Date.now();
+    const runIds = new Set<string>();
+    const inflight = this.store.listInflightTurnRows();
+    const inflightSteps = this.store.listRunningPlanStepRows();
+    for (const turn of inflight) runIds.add(turn.run_id);
+    for (const step of inflightSteps) runIds.add(step.run_id);
+    const deadline = startedAt + graceMs;
+    while (!this.closed && Date.now() < deadline) {
+      const active = this.store.listInflightTurnRows();
+      if (
+        active.length === 0 &&
+        this.store.listRunningPlanStepRows().length === 0 &&
+        this.schedulers.size === 0
+      )
+        break;
+      await sleep(10);
+    }
+    const remaining = this.store.listInflightTurnRows();
+    for (const turn of remaining) runIds.add(turn.run_id);
+    const remainingSteps = this.store.listRunningPlanStepRows();
+    const unfinished = remaining.length + remainingSteps.length;
+    const settled = Math.max(
+      0,
+      inflight.length + inflightSteps.length - unfinished,
+    );
+    const summary: DrainSummary = {
+      id: newId("drain"),
+      outcome: unfinished > 0 ? "timeout" : "complete",
+      graceMs,
+      startedAt,
+      finishedAt: Date.now(),
+      scope: "daemon",
+      runIds: [...runIds],
+      settled,
+      interrupted: unfinished,
+      closed: true,
+    };
+    await this.finalizeShutdown(summary);
+    this.drainSummary = summary;
+    return summary;
+  }
+
   output(id: string, artifactId: string): ArtifactOutput {
     this.ensureOpen();
     this.requireRun(id);
     return readArtifactOutput(this.store, id, artifactId);
   }
 
-  async close(): Promise<void> {
+  /**
+   * Terminal shutdown. Only called by `runDrain` after the grace window; any
+   * turn that is still in flight could not be confirmed, so it is interrupted
+   * with a durable blocker and never resubmitted.
+   */
+  private async finalizeShutdown(summary: DrainSummary): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const timedOut = summary.interrupted > 0;
+    const error = timedOut
+      ? DRAIN_OUTCOME_UNKNOWN
+      : "daemon stopped while the turn was in flight";
     for (const controller of this.runAborts.values()) controller.abort();
     for (const handle of this.turnHandles.values()) {
       handle.controller.abort();
     }
 
+    for (const step of this.store.listRunningPlanStepRows()) {
+      this.markPlanStepInterrupted(
+        step.run_id,
+        step.wave_id,
+        step.step_id,
+        error,
+      );
+    }
     const inflight = this.store.listInflightTurnRows();
     const groupCounts = new Map<string, number>();
     const affectedRuns = new Set<string>();
@@ -913,7 +2106,7 @@ export class EngineImpl implements Engine {
         for (const turn of inflight) {
           this.store.updateTurn(turn.id, {
             state: "interrupted",
-            error: "daemon stopped while the turn was in flight",
+            error,
             finished_at: now,
           });
           this.store.emit({
@@ -921,8 +2114,29 @@ export class EngineImpl implements Engine {
             waveId: turn.wave_id,
             agentId: turn.agent_id,
             type: "turn.interrupted",
-            data: { turnId: turn.id, reason: "daemon_stopped" },
+            data: {
+              turnId: turn.id,
+              attemptId: turn.attempt_id,
+              reason: timedOut ? "drain_timeout" : "daemon_stopped",
+            },
           });
+          this.store.appendRecovery(turn.run_id, {
+            daemon: this.generation,
+            action: "interrupted",
+            reason: error,
+            waveId: turn.wave_id,
+            agentId: turn.agent_id,
+            ...(turn.attempt_id === null ? {} : { attemptId: turn.attempt_id }),
+            at: now,
+          });
+          // A timed-out attempt may have produced an unknown effect: hold the
+          // step behind an explicit blocker so no automatic retry can replay it.
+          if (timedOut) {
+            this.store.updateAgent(turn.run_id, turn.agent_id, {
+              blocker:
+                "unknown effect: drain timed out before a conclusive result",
+            });
+          }
         }
         for (const message of this.store.listDeliveringMessageRows()) {
           this.store.updateMessage(message.id, {
@@ -940,19 +2154,23 @@ export class EngineImpl implements Engine {
         for (const runId of affectedRuns) {
           this.store.updateRun(runId, {
             status: "paused",
-            error: "daemon stopped with in-flight work",
+            error: timedOut
+              ? DRAIN_PAUSED_RUN
+              : "daemon stopped with in-flight work",
             updated_at: now,
           });
           this.store.emit({
             runId,
             type: "run.paused",
-            data: { reason: "daemon_stopped" },
+            data: { reason: timedOut ? "drain_timeout" : "daemon_stopped" },
           });
           for (const agent of this.store.getAgentRows(runId)) {
             if (agent.status === "running") {
               this.store.updateAgent(runId, agent.id, {
                 status: "interrupted",
-                error: "daemon stopped while the turn was in flight",
+                error: timedOut
+                  ? DRAIN_OUTCOME_UNKNOWN
+                  : "daemon stopped while the turn was in flight",
                 finished_at: now,
               });
               this.store.emit({
@@ -960,7 +2178,7 @@ export class EngineImpl implements Engine {
                 waveId: agent.wave_id,
                 agentId: agent.id,
                 type: "agent.interrupted",
-                data: { reason: "daemon_stopped" },
+                data: { reason: timedOut ? "drain_timeout" : "daemon_stopped" },
               });
             }
           }
@@ -1019,6 +2237,10 @@ export class EngineImpl implements Engine {
       const run = this.store.getRunRow(runId);
       if (run === undefined) return;
       if (TERMINAL_RUN.has(run.status) || run.status === "paused") return;
+      // A persisted operator stop outlives the daemon: never admit new work.
+      if (run.stopped === 1) return;
+      // During a drain no new admission may start; queued work waits.
+      if (this.draining()) return;
 
       const waves = this.store.getWaveRows(runId);
       const actionable = waves.find((wave) => !TERMINAL_WAVE.has(wave.status));
@@ -1078,6 +2300,9 @@ export class EngineImpl implements Engine {
       if (actionable.status === "paused") return;
 
       if (actionable.status === "pending") {
+        const awaited = await this.awaitPlanSteps(runId, actionable.id);
+        if (awaited === "paused") return;
+        if (awaited === "not-ready") return;
         const now = Date.now();
         this.store.tx(() => {
           this.store.updateRun(runId, {
@@ -1112,8 +2337,413 @@ export class EngineImpl implements Engine {
     }
   }
 
+  /**
+   * Run the declared non-agent steps of a wave that are ready and settle them
+   * durably. Returns `ready` when no step is pending, `paused` when a step needs
+   * operator attention (unknown effect, unknown verdict, cancellation) and
+   * `not-ready` when at least one dependency has not settled yet.
+   */
+  private async awaitPlanSteps(
+    runId: string,
+    waveId: string,
+  ): Promise<"ready" | "paused" | "not-ready"> {
+    if (this.store.getPlanStepRows(runId).length === 0) return "ready";
+    let progressed = true;
+    while (progressed && !this.closed) {
+      progressed = false;
+      const rows = this.store.getPlanStepRows(runId);
+      if (rows.length === 0) return "ready";
+      const byKey = new Map<string, PlanStepRow>();
+      for (const row of rows) byKey.set(stepKey(row.wave_id, row.step_id), row);
+      const settle = (ref: PlanStepRef): "succeeded" | "failed" | "pending" => {
+        const row = byKey.get(stepKey(ref.waveId, ref.id));
+        if (row === undefined) {
+          const agent = this.store.getAgentRow(runId, ref.id);
+          if (agent === undefined) return "pending";
+          return agent.wave_id === ref.waveId && agent.status === "succeeded"
+            ? "succeeded"
+            : agent.status === "failed"
+              ? "failed"
+              : "pending";
+        }
+        if (row.status === "succeeded") return "succeeded";
+        if (row.status === "failed" || row.status === "blocked")
+          return "failed";
+        return "pending";
+      };
+      const dependsOf = (row: PlanStepRow): PlanStepRef[] =>
+        fromJson<PlanStepRef[]>(row.depends_json, []);
+      const paused = rows.find(
+        (row) =>
+          row.wave_id === waveId &&
+          (row.status === "interrupted" || row.status === "cancelled"),
+      );
+      if (paused !== undefined) {
+        this.pauseForPlanStep(runId, waveId, paused);
+        return "paused";
+      }
+      const failedDep = rows.find(
+        (row) =>
+          row.wave_id === waveId &&
+          row.status === "pending" &&
+          dependsOf(row).some((ref) => settle(ref) === "failed"),
+      );
+      if (failedDep !== undefined) {
+        this.blockPlanStep(runId, waveId, failedDep, "an upstream step failed");
+        progressed = true;
+        continue;
+      }
+      const ready = rows.filter(
+        (row) =>
+          row.wave_id === waveId &&
+          row.status === "pending" &&
+          dependsOf(row).every((ref) => settle(ref) === "succeeded"),
+      );
+      if (ready.length > 0) {
+        if (this.isPlanStepAdmissionBlocked(runId)) return "not-ready";
+        await Promise.all(
+          ready.map((row) => this.executePlanStep(runId, waveId, row.step_id)),
+        );
+        progressed = true;
+        continue;
+      }
+      const outstanding = rows.some(
+        (row) => row.wave_id === waveId && row.status === "pending",
+      );
+      if (outstanding) return "not-ready";
+      const failed = rows.find(
+        (row) =>
+          row.wave_id === waveId &&
+          (row.status === "failed" || row.status === "blocked"),
+      );
+      if (failed !== undefined) {
+        this.pauseForPlanStep(runId, waveId, failed);
+        return "paused";
+      }
+      return "ready";
+    }
+    return "not-ready";
+  }
+
+  /** Execute exactly one declared step unless another caller already has it. */
+  private async executePlanStep(
+    runId: string,
+    waveId: string,
+    stepId: string,
+  ): Promise<void> {
+    const key = `${runId}/${stepKey(waveId, stepId)}`;
+    if (this.executingSteps.has(key)) return;
+    this.executingSteps.add(key);
+    try {
+      await this.executePlanStepInner(runId, waveId, stepId);
+    } catch (error) {
+      if (this.closed) return;
+      const failure = asAgentFlowError(error);
+      const row = this.store.getPlanStepRow(runId, waveId, stepId);
+      if (row !== undefined && row.status === "running") {
+        this.store.tx(() => {
+          this.store.updatePlanStep(runId, waveId, stepId, {
+            status: "failed",
+            passed: 0,
+            error: failure.message,
+            finished_at: Date.now(),
+          });
+          this.store.emit({
+            runId,
+            waveId,
+            type: `step.failed`,
+            data: { stepId, kind: row.kind, error: failure.message },
+          });
+        });
+      }
+    } finally {
+      this.executingSteps.delete(key);
+    }
+  }
+
+  private async executePlanStepInner(
+    runId: string,
+    waveId: string,
+    stepId: string,
+  ): Promise<void> {
+    const row = this.store.getPlanStepRow(runId, waveId, stepId);
+    if (row === undefined || row.status !== "pending") return;
+    if (this.isPlanStepAdmissionBlocked(runId)) return;
+    const candidates = this.handlers.get(row.handler) ?? [];
+    const handler = candidates.find(
+      (entry) => entry.version === row.handler_version,
+    );
+    if (handler === undefined) {
+      const blocker = `no trusted handler ${row.handler}@${row.handler_version} is registered`;
+      this.markPlanStepInterrupted(runId, waveId, stepId, blocker);
+      return;
+    }
+    // Rotation retries the same declaration but records a new attempt identity,
+    // so a reused result never inherits `running` from a superseded attempt.
+    const attemptId = this.store.previousPlanStepResult(
+      runId,
+      waveId,
+      stepId,
+      row.attempt_id,
+    )
+      ? newId("attempt")
+      : row.attempt_id;
+    this.store.tx(() => {
+      this.store.updatePlanStep(runId, waveId, stepId, { status: "running" });
+      this.store.emit({
+        runId,
+        waveId,
+        type: "step.started",
+        data: {
+          stepId,
+          kind: row.kind,
+          handler: row.handler,
+          handlerVersion: row.handler_version,
+          attemptId,
+        },
+      });
+    });
+
+    const dependsOn = fromJson<PlanStepRef[]>(row.depends_json, []);
+    const upstream = new Map<string, unknown>();
+    for (const ref of dependsOn) {
+      const upstreamRow = this.store.getPlanStepRow(runId, ref.waveId, ref.id);
+      if (upstreamRow !== undefined) {
+        const result = planStepRowToResult(upstreamRow);
+        upstream.set(stepKey(ref.waveId, ref.id), {
+          status: result.status,
+          passed: result.passed,
+          data: result.data,
+        });
+        continue;
+      }
+      const agent = this.store.getAgentRow(runId, ref.id);
+      upstream.set(stepKey(ref.waveId, ref.id), {
+        status: agent?.status ?? "unknown",
+        result:
+          agent?.result_json === null || agent?.result_json === undefined
+            ? undefined
+            : fromJson<unknown>(agent.result_json, undefined),
+      });
+    }
+
+    const context: PlanHandlerContext = {
+      runId,
+      waveId,
+      stepId,
+      kind: row.kind,
+      handler: row.handler,
+      handlerVersion: row.handler_version,
+      cwd: row.cwd ?? process.cwd(),
+      dependsOn,
+      upstream,
+      signal: this.getRunAbort(runId).signal,
+    };
+
+    let output: PlanHandlerOutput;
+    try {
+      output = await handler.run(context);
+    } catch (error) {
+      if (this.closed) return;
+      const run = this.store.getRunRow(runId);
+      if (
+        run === undefined ||
+        run.status === "cancelled" ||
+        run.stopped === 1
+      ) {
+        this.store.tx(() => {
+          this.store.updatePlanStep(runId, waveId, stepId, {
+            status: "cancelled",
+            error: "the handler was aborted",
+            finished_at: Date.now(),
+          });
+          this.store.emit({
+            runId,
+            waveId,
+            type: "step.cancelled",
+            data: { stepId, kind: row.kind },
+          });
+        });
+        return;
+      }
+      this.store.tx(() => {
+        this.store.updatePlanStep(runId, waveId, stepId, {
+          status: "failed",
+          passed: row.kind === "gate" ? 0 : null,
+          error: (error as Error).message,
+          finished_at: Date.now(),
+        });
+        this.store.emit({
+          runId,
+          waveId,
+          type: "step.failed",
+          data: { stepId, kind: row.kind, error: (error as Error).message },
+        });
+      });
+      return;
+    }
+
+    if (this.closed) return;
+    if (!isPlainObject(output)) {
+      throw new AgentFlowError(
+        "validation",
+        `handler ${row.handler}@${row.handler_version} returned a non-object result`,
+      );
+    }
+    const normalized = normalizeHandlerOutput(output, row.kind);
+    let dataJson: string | null = null;
+    if (normalized.data !== undefined) {
+      dataJson = toJson(normalized.data);
+      if (dataJson.length > PLAN_STEP_DATA_MAX_BYTES) {
+        throw new AgentFlowError(
+          "validation",
+          `handler ${row.handler}@${row.handler_version} returned data larger than ${PLAN_STEP_DATA_MAX_BYTES} bytes`,
+        );
+      }
+    }
+    const now = Date.now();
+    this.store.tx(() => {
+      this.store.updatePlanStep(runId, waveId, stepId, {
+        status: normalized.status,
+        passed:
+          normalized.passed === undefined ? null : normalized.passed ? 1 : 0,
+        data_json: dataJson,
+        reason: normalized.reason ?? null,
+        error: null,
+        finished_at: now,
+      });
+      this.store.emit({
+        runId,
+        waveId,
+        type: `step.${normalized.status}`,
+        data: {
+          stepId,
+          kind: row.kind,
+          handler: row.handler,
+          handlerVersion: row.handler_version,
+          ...(normalized.passed === undefined
+            ? {}
+            : { passed: normalized.passed }),
+          ...(normalized.reason === undefined
+            ? {}
+            : { reason: normalized.reason }),
+        },
+      });
+    });
+  }
+
+  /** Mark a ready step that will never run because a dependency failed. */
+  private blockPlanStep(
+    runId: string,
+    waveId: string,
+    row: PlanStepRow,
+    reason: string,
+  ): void {
+    this.store.tx(() => {
+      this.store.updatePlanStep(runId, waveId, row.step_id, {
+        status: "blocked",
+        reason,
+        finished_at: Date.now(),
+      });
+      this.store.emit({
+        runId,
+        waveId,
+        type: "step.blocked",
+        data: { stepId: row.step_id, kind: row.kind, reason },
+      });
+    });
+  }
+
+  /** A step whose effect is unknown always pauses the run, never replays. */
+  private markPlanStepInterrupted(
+    runId: string,
+    waveId: string,
+    stepId: string,
+    reason: string,
+  ): void {
+    const row = this.store.getPlanStepRow(runId, waveId, stepId);
+    if (row === undefined) return;
+    const now = Date.now();
+    const blocker =
+      "unknown effect: the step outcome could not be confirmed; review the result before rotating or resuming";
+    this.store.tx(() => {
+      this.store.updatePlanStep(runId, waveId, stepId, {
+        status: "interrupted",
+        error: reason,
+        finished_at: now,
+      });
+      this.store.emit({
+        runId,
+        waveId,
+        type: "step.interrupted",
+        data: { stepId, kind: row.kind, reason },
+      });
+      this.store.appendRecovery(runId, {
+        daemon: this.generation,
+        action: "interrupted",
+        reason,
+        waveId,
+        stepId,
+        attemptId: row.attempt_id,
+        blocker,
+        at: now,
+      });
+      this.store.updateWave(runId, waveId, {
+        status: "paused",
+        finished_at: now,
+      });
+      this.store.updateRun(runId, {
+        status: "paused",
+        error: reason,
+        updated_at: now,
+      });
+      this.store.emit({ runId, waveId, type: "wave.paused" });
+      this.store.emit({
+        runId,
+        type: "run.paused",
+        data: { reason: "step_interrupted", waveId, stepId },
+      });
+    });
+  }
+
+  private pauseForPlanStep(
+    runId: string,
+    waveId: string,
+    row: PlanStepRow,
+  ): void {
+    const now = Date.now();
+    const reason = row.error ?? `step ${row.step_id} needs operator attention`;
+    this.store.tx(() => {
+      this.store.updateWave(runId, waveId, {
+        status: "paused",
+        finished_at: now,
+      });
+      this.store.updateRun(runId, {
+        status: "paused",
+        error: reason,
+        updated_at: now,
+      });
+      this.store.emit({ runId, waveId, type: "wave.paused" });
+      this.store.emit({
+        runId,
+        type: "run.paused",
+        data: { reason: "step_paused", waveId, stepId: row.step_id },
+      });
+    });
+  }
+
+  private isPlanStepAdmissionBlocked(runId: string): boolean {
+    if (this.closed || this.draining()) return true;
+    const run = this.store.getRunRow(runId);
+    if (run === undefined) return true;
+    if (run.stopped === 1) return true;
+    if (run.status === "cancelled" || run.status === "failed") return true;
+    if (run.status === "completed" || run.status === "paused") return true;
+    return false;
+  }
+
   private async executeWave(runId: string, waveId: string): Promise<void> {
-    while (!this.closed) {
+    while (!this.closed && !this.draining()) {
       const run = this.store.getRunRow(runId);
       if (
         run === undefined ||
@@ -1139,6 +2769,13 @@ export class EngineImpl implements Engine {
     const agents = this.store
       .getAgentRows(runId)
       .filter((agent) => agent.wave_id === waveId);
+    if (
+      agents.some(
+        (agent) => agent.status === "pending" || agent.status === "running",
+      )
+    ) {
+      return;
+    }
     const now = Date.now();
 
     if (agents.some((agent) => agent.status === "failed")) {
@@ -1411,11 +3048,24 @@ export class EngineImpl implements Engine {
     });
 
     let sessionId = agent.session_id;
-    if (sessionId === null) {
-      const sessionConfig = this.modules.sessionConfiguration();
+    let sessionConfig: TurnRequest["sessionConfiguration"];
+    if (sessionId === null || agent.turns === 0) {
       try {
-        // Only pass the third argument when a module is configured; providers
-        // keep their previous request body/behavior otherwise.
+        sessionConfig = await configureSession(
+          spec,
+          profile,
+          this.modules.sessionConfiguration(),
+        );
+      } catch (error) {
+        this.markAgent(agent, "interrupted", {
+          reason: `agent configuration failed: ${asAgentFlowError(error).message}`,
+        });
+        return;
+      }
+    }
+    if (sessionId === null) {
+      try {
+        if (this.closed || this.isAgentSettlingBlocked(runId, agentId)) return;
         sessionId =
           sessionConfig === undefined
             ? await adapter.open(spec, profile)
@@ -1447,7 +3097,7 @@ export class EngineImpl implements Engine {
     let rateLimitAttempts = 0;
 
     while (!this.closed) {
-      if (this.isAgentStopped(runId, agentId)) return;
+      if (this.draining() || this.isAdmissionBlocked(runId, agentId)) return;
       const currentAgent = this.store.getAgentRow(runId, agentId);
       if (currentAgent === undefined) return;
       const currentRun = this.store.getRunRow(runId);
@@ -1455,21 +3105,26 @@ export class EngineImpl implements Engine {
 
       const group = this.quota.ensure(profile);
       const runAbort = this.getRunAbort(runId);
-      const acquired = await this.quota.acquire(
+      // The run ceiling gates admission before the shared group, so a lowered
+      // cap never interrupts turns that were already admitted.
+      const ceiling = await this.waitForTurnSlot(
+        runId,
         group,
-        () => this.isAgentStopped(runId, agentId),
+        () => this.draining() || this.isAdmissionBlocked(runId, agentId),
         runAbort.signal,
       );
-      if (!acquired.ok) {
-        if (acquired.reason === "exhausted") {
+      if (!ceiling.ok) {
+        if (ceiling.reason === "exhausted") {
           this.markAgent(currentAgent, "paused", {
             reason: "shared quota is exhausted",
             error: "quota exhausted",
           });
-        } else if (acquired.reason === "missing") {
+        } else if (ceiling.reason === "missing") {
           this.markAgent(currentAgent, "interrupted", {
             reason: "quota group is missing",
           });
+        } else if (ceiling.reason === "stopped") {
+          return;
         }
         return;
       }
@@ -1538,15 +3193,32 @@ export class EngineImpl implements Engine {
         profile,
         prompt,
         signal: controller.signal,
-        onReceipt: (receipt) => {
+        ...(sessionConfig === undefined
+          ? {}
+          : { sessionConfiguration: sessionConfig }),
+        onReceipt: (receipt, nativeSessionId) => {
           if (this.closed) return;
           try {
             const turn = this.store.getTurnRow(turnId);
             if (turn === undefined) return;
             if (turn.state !== "admitted" && turn.state !== "running") return;
-            if (turn.receipt === receipt) return;
+            if (
+              turn.receipt === receipt &&
+              (nativeSessionId === undefined ||
+                turn.session_id === nativeSessionId)
+            )
+              return;
             this.store.tx(() => {
-              this.store.updateTurn(turnId, { receipt });
+              this.store.updateTurn(turnId, {
+                receipt,
+                ...(nativeSessionId === undefined
+                  ? {}
+                  : { session_id: nativeSessionId }),
+              });
+              if (nativeSessionId !== undefined)
+                this.store.updateAgent(runId, agentId, {
+                  session_id: nativeSessionId,
+                });
               this.store.emit({
                 runId,
                 waveId: currentAgent.wave_id,
@@ -1682,6 +3354,11 @@ export class EngineImpl implements Engine {
         result,
       );
 
+      if (result.status === "succeeded" && !this.draining()) {
+        await this.captureProviderHistory(adapter, profile, session);
+        if (this.closed || this.isAgentSettlingBlocked(runId, agentId)) return;
+      }
+
       if (result.status === "succeeded") {
         const groupSnapshot = this.quota.recordSuccess(group);
         if (groupSnapshot !== undefined) {
@@ -1709,7 +3386,8 @@ export class EngineImpl implements Engine {
             resultText: result.text,
             signal: runAbort.signal,
           });
-          if (this.closed || this.isAgentStopped(runId, agentId)) return;
+          if (this.closed || this.isAgentSettlingBlocked(runId, agentId))
+            return;
           if (moduleOutcome !== undefined) {
             if (moduleOutcome === "paused") return;
             prompt = moduleOutcome;
@@ -1719,7 +3397,7 @@ export class EngineImpl implements Engine {
         }
 
         this.stageArtifacts(runId, currentAgent, result.artifacts);
-        if (this.isAgentStopped(runId, agentId)) return;
+        if (this.isAgentSettlingBlocked(runId, agentId)) return;
 
         let decision: TurnDecision | undefined;
         if (strategy.decide !== undefined) {
@@ -1732,7 +3410,7 @@ export class EngineImpl implements Engine {
               verify: (name, evidence) => this.verify(name, evidence),
             });
           } catch (error) {
-            if (this.isAgentStopped(runId, agentId)) return;
+            if (this.isAgentSettlingBlocked(runId, agentId)) return;
             const failure = asAgentFlowError(error);
             this.markAgent(currentAgent, "failed", {
               reason: `strategy decision failed: ${failure.message}`,
@@ -1742,7 +3420,7 @@ export class EngineImpl implements Engine {
             return;
           }
         }
-        if (this.isAgentStopped(runId, agentId)) return;
+        if (this.isAgentSettlingBlocked(runId, agentId)) return;
 
         if (decision === undefined || decision.status === "complete") {
           const staged = this.stageArtifacts(
@@ -1897,7 +3575,10 @@ export class EngineImpl implements Engine {
     if (reply.kind === "invalid") {
       // A mixed JSON/artifact reply or malformed envelope must be visible, not
       // silently treated as a successful ordinary answer.
-      if (this.closed || this.isAgentStopped(input.runId, input.agentId)) {
+      if (
+        this.closed ||
+        this.isAgentSettlingBlocked(input.runId, input.agentId)
+      ) {
         return "paused";
       }
       this.store.emit({
@@ -1943,7 +3624,7 @@ export class EngineImpl implements Engine {
     // Re-check cancellation immediately before handing control to a module.
     if (
       this.closed ||
-      this.isAgentStopped(input.runId, input.agentId) ||
+      this.isAgentSettlingBlocked(input.runId, input.agentId) ||
       input.signal.aborted
     ) {
       return "paused";
@@ -2005,7 +3686,7 @@ export class EngineImpl implements Engine {
 
     if (
       this.closed ||
-      this.isAgentStopped(input.runId, input.agentId) ||
+      this.isAgentSettlingBlocked(input.runId, input.agentId) ||
       input.signal.aborted
     ) {
       return "paused";
@@ -2058,6 +3739,24 @@ export class EngineImpl implements Engine {
     });
   }
 
+  private async captureProviderHistory(
+    adapter: ProviderAdapter,
+    profile: Profile,
+    sessionId: string,
+  ): Promise<void> {
+    const history = adapter.createHistory?.(profile);
+    if (history === undefined || history === "disabled") return;
+    await readProviderHistory(
+      { id: adapter.id, history },
+      new HistoryStore(this.store),
+      {
+        sessionId,
+        maxPages: 4,
+        signal: AbortSignal.timeout(2000),
+      },
+    );
+  }
+
   private stageArtifacts(
     runId: string,
     agent: { id: string; wave_id: string; spec_json: string },
@@ -2078,6 +3777,18 @@ export class EngineImpl implements Engine {
         }),
       ]),
     );
+    const attemptId = this.store
+      .getTurnRows(runId, agent.id)
+      .at(-1)?.attempt_id;
+    const metadata = this.store.listPlanMetaRows(runId).at(-1);
+    const phases =
+      metadata === undefined
+        ? []
+        : (fromJson<RunPlanMetadata | undefined>(metadata.meta_json, undefined)
+            ?.phases ?? []);
+    const phaseId =
+      phases.find((phase) => phase.waveIds.includes(agent.wave_id))?.id ??
+      agent.wave_id;
     const merged: Record<string, unknown> = {};
     for (const [artifactId, raw] of Object.entries(artifacts)) {
       const declaration = declarations.get(artifactId);
@@ -2093,7 +3804,30 @@ export class EngineImpl implements Engine {
       }
       if (raw === undefined) continue;
       const prepared = prepareArtifact(declaration, raw, spec.cwd);
+      if (declaration.type === "file")
+        mkdirSync(this.artifactRoot, { recursive: true, mode: 0o700 });
       this.store.tx(() => {
+        const version = this.store.recordArtifactVersion({
+          runId,
+          declaration,
+          raw,
+          cwd: spec.cwd,
+          origin: {
+            agentId: agent.id,
+            phaseId,
+            ...(attemptId ? { attemptId } : {}),
+          },
+          options: { root: this.artifactRoot },
+        });
+        if (version.state === "invalid") {
+          prepared.state = "invalid";
+          prepared.error = version.version.error;
+          delete prepared.path;
+        } else if (version.version.storedPath) {
+          prepared.path = realpathSync(
+            join(this.artifactRoot, version.version.storedPath),
+          );
+        }
         this.store.updateArtifact(runId, artifactId, {
           state: prepared.state,
           value_json:
@@ -2116,6 +3850,10 @@ export class EngineImpl implements Engine {
               : "artifact.invalid",
           data: {
             artifactId,
+            version: version.version.version,
+            ...(version.version.digest
+              ? { digest: version.version.digest }
+              : {}),
             ...(prepared.error === undefined ? {} : { error: prepared.error }),
           },
         });
@@ -2329,7 +4067,338 @@ export class EngineImpl implements Engine {
     if (delivered && !this.closed) this.scheduleRun(runId);
   }
 
-  // ---------------------------------------------------------------- helpers
+  // ------------------------------------------------------- operator helpers
+
+  private actionOptions(options: {
+    actionId: string;
+    actor?: string;
+    reason?: string;
+  }): OperatorOptions & { actionId: string };
+  private actionOptions(options: {
+    actionId?: string;
+    actor?: string;
+    reason?: string;
+  }): OperatorOptions;
+  private actionOptions(options: {
+    actionId?: string;
+    actor?: string;
+    reason?: string;
+  }): OperatorOptions {
+    if (!isPlainObject(options)) {
+      throw new AgentFlowError(
+        "validation",
+        "operator options must be an object",
+      );
+    }
+    if (options.actionId !== undefined) {
+      if (typeof options.actionId !== "string" || options.actionId === "") {
+        throw new AgentFlowError(
+          "validation",
+          "options.actionId must be a non-empty string",
+        );
+      }
+    }
+    if (options.actor !== undefined && typeof options.actor !== "string") {
+      throw new AgentFlowError("validation", "options.actor must be a string");
+    }
+    if (options.reason !== undefined && typeof options.reason !== "string") {
+      throw new AgentFlowError("validation", "options.reason must be a string");
+    }
+    return {
+      actor: options.actor ?? OPERATOR_ACTOR,
+      ...(options.reason === undefined ? {} : { reason: options.reason }),
+      ...(options.actionId === undefined ? {} : { actionId: options.actionId }),
+    };
+  }
+
+  /**
+   * Apply one operator action atomically with its receipt and event. The event
+   * carries the receipt id so logs can be correlated to the audited change.
+   */
+  private persistOperatorAction(
+    runId: string,
+    actionId: string,
+    kind: OperatorActionKind,
+    actor: string,
+    reason: string | undefined,
+    oldValue: unknown,
+    newValue: unknown,
+    apply: () => void,
+  ): void {
+    const now = Date.now();
+    this.store.withReceipt(actionId, () => {
+      this.store.tx(() => {
+        apply();
+        this.store.insertOperation({
+          id: actionId,
+          runId,
+          kind,
+          actor,
+          ...(reason === undefined ? {} : { reason }),
+          oldValue,
+          newValue,
+          at: now,
+        });
+        this.store.emit({
+          runId,
+          type: `operator.${kind}`,
+          origin: { daemon: this.generation, actionId },
+          data: { actor, ...(reason === undefined ? {} : { reason }) },
+        });
+      });
+    });
+  }
+
+  private requireOperation(id: string, runId: string): OperationReceipt {
+    const row = this.store.getOperationRow(id);
+    if (row === undefined || row.run_id !== runId) {
+      throw new AgentFlowError(
+        "internal",
+        `operation ${id} was not persisted for run ${runId}`,
+      );
+    }
+    return operationReceipt(row, false, runId);
+  }
+
+  /** Failed, and never-admitted blocked, steps eligible for `retryRun`. */
+  private retryCandidates(runId: string): RetryCandidate[] {
+    const candidates: RetryCandidate[] = [];
+    for (const agent of this.store.getAgentRows(runId)) {
+      if (agent.status === "failed") {
+        const uncertain = agent.blocker !== null;
+        candidates.push({
+          agentId: agent.id,
+          waveId: agent.wave_id,
+          status: agent.status,
+          kind: "failed",
+          eligible: true,
+          ...(uncertain ? { blocker: agent.blocker as string } : {}),
+        });
+        continue;
+      }
+      if (agent.status === "interrupted") {
+        candidates.push({
+          agentId: agent.id,
+          waveId: agent.wave_id,
+          status: agent.status,
+          kind: "failed",
+          eligible: false,
+          blocker:
+            agent.blocker ??
+            "unknown effect: a native turn may have been admitted before the cut",
+        });
+        continue;
+      }
+      if (agent.status === "pending" || agent.status === "paused") {
+        const wave = this.store.getWaveRow(runId, agent.wave_id);
+        if (wave !== undefined && wave.status === "blocked") {
+          candidates.push({
+            agentId: agent.id,
+            waveId: agent.wave_id,
+            status: agent.status,
+            kind: "blocked",
+            eligible: true,
+          });
+        }
+      }
+    }
+    return candidates;
+  }
+
+  private reopenWave(runId: string, waveId: string): void {
+    const wave = this.store.getWaveRow(runId, waveId);
+    if (wave === undefined) return;
+    if (
+      wave.status === "blocked" ||
+      wave.status === "failed" ||
+      wave.status === "paused"
+    ) {
+      this.store.updateWave(runId, waveId, {
+        status: "pending",
+        started_at: null,
+        finished_at: null,
+      });
+    }
+  }
+
+  /** Steps completed in the source run whose semantics still match the plan. */
+  private retainedResults(
+    runId: string,
+    plan: RunPlan,
+    meta: RunPlanMetadata,
+  ): Array<{
+    agentId: string;
+    sessionId: string | null;
+    turns: number;
+    resultJson: string | null;
+    sourceRunId: string;
+    sourceRevision: number;
+  }> {
+    const steps = new Map(meta.steps.map((step) => [step.id, step]));
+    const retained: ReturnType<EngineImpl["retainedResults"]> = [];
+    for (const wave of plan.waves) {
+      for (const spec of wave.agents) {
+        const step = steps.get(spec.id);
+        if (step === undefined) continue;
+        const source = this.store.getAgentRow(runId, spec.id);
+        if (source === undefined || source.status !== "succeeded") continue;
+        const profileId = spec.profile ?? source.profile_id;
+        if (
+          source.semantics_digest !== null &&
+          source.semantics_digest !== stepSemantics(spec, profileId)
+        ) {
+          continue;
+        }
+        retained.push({
+          agentId: spec.id,
+          sessionId: source.session_id,
+          turns: source.turns,
+          resultJson: source.result_json,
+          sourceRunId: runId,
+          sourceRevision: this.store.listPlanMetaRows(runId).length,
+        });
+      }
+    }
+    return retained;
+  }
+
+  /** Structural diff between the source run's persisted work and a new plan. */
+  private diffPlan(
+    runId: string,
+    plan: RunPlan,
+    meta: RunPlanMetadata,
+  ): PlanDiffEntry[] {
+    const diff: PlanDiffEntry[] = [];
+    const existingWaves = new Map(
+      this.store.getWaveRows(runId).map((wave) => [wave.id, wave]),
+    );
+    const existingAgents = new Map(
+      this.store.getAgentRows(runId).map((agent) => [agent.id, agent]),
+    );
+    const steps = new Map(meta.steps.map((step) => [step.id, step]));
+    const seenWaves = new Set<string>();
+    const seenAgents = new Set<string>();
+    for (const wave of plan.waves) {
+      seenWaves.add(wave.id);
+      if (!existingWaves.has(wave.id)) {
+        diff.push({ change: "added", scope: "wave", id: wave.id, keep: false });
+      }
+      for (const spec of wave.agents) {
+        seenAgents.add(spec.id);
+        const step = steps.get(spec.id);
+        const agent = existingAgents.get(spec.id);
+        if (step === undefined) continue;
+        if (agent === undefined) {
+          diff.push({
+            change: "added",
+            scope: "agent",
+            id: spec.id,
+            keep: false,
+          });
+          continue;
+        }
+        const semantic = stepSemantics(spec, spec.profile ?? agent.profile_id);
+        const keep =
+          agent.status === "succeeded" &&
+          (agent.semantics_digest === null ||
+            agent.semantics_digest === semantic);
+        diff.push({
+          change: keep ? "changed" : "changed",
+          scope: "agent",
+          id: spec.id,
+          keep,
+        });
+      }
+    }
+    for (const [waveId] of existingWaves) {
+      if (!seenWaves.has(waveId)) {
+        diff.push({
+          change: "removed",
+          scope: "wave",
+          id: waveId,
+          keep: false,
+        });
+      }
+    }
+    for (const [agentId] of existingAgents) {
+      if (!seenAgents.has(agentId)) {
+        diff.push({
+          change: "removed",
+          scope: "agent",
+          id: agentId,
+          keep: false,
+        });
+      }
+    }
+    return diff;
+  }
+
+  private async clearQuotaIfExhausted(runId: string): Promise<void> {
+    for (const agent of this.store.getAgentRows(runId)) {
+      if (agent.status !== "pending" && agent.status !== "paused") continue;
+      const profile = fromJson<Profile>(agent.profile_json, {
+        id: agent.profile_id,
+        adapter: agent.adapter,
+        settings: {},
+      });
+      try {
+        this.store.clearQuotaExhausted(quotaGroupName(profile));
+      } catch {
+        // Quota clearing is best effort during continuation.
+      }
+    }
+  }
+
+  /**
+   * Wait for one free turn slot in this run and the shared quota group. The run
+   * ceiling is checked first; a lowered cap simply delays queued admission.
+   */
+  private async waitForTurnSlot(
+    runId: string,
+    group: string,
+    isStopped: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; reason?: WaitOutcome["reason"] }> {
+    while (true) {
+      if (isStopped()) return { ok: false, reason: "stopped" };
+      if (signal?.aborted) return { ok: false, reason: "cancelled" };
+      const run = this.store.getRunRow(runId);
+      if (run === undefined) return { ok: false, reason: "stopped" };
+      if (
+        run.max_concurrent !== null &&
+        this.store.countActiveTurns(runId) >= run.max_concurrent
+      ) {
+        try {
+          await sleep(10, signal);
+        } catch {
+          return { ok: false, reason: "stopped" };
+        }
+        continue;
+      }
+      const acquired = await this.quota.acquire(group, isStopped, signal);
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          reason: acquired.reason === "cancelled" ? "stopped" : acquired.reason,
+        };
+      }
+      if (isStopped()) {
+        this.store.releaseQuota(group);
+        return { ok: false, reason: "stopped" };
+      }
+      const latest = this.store.getRunRow(runId);
+      if (
+        latest !== undefined &&
+        latest.max_concurrent !== null &&
+        this.store.countActiveTurns(runId) > latest.max_concurrent
+      ) {
+        // A concurrent admission used this slot; release it and wait again.
+        this.store.releaseQuota(group);
+        continue;
+      }
+      return { ok: true };
+    }
+  }
 
   private resolveAgent(
     spec: AgentSpec,
@@ -2411,12 +4480,35 @@ export class EngineImpl implements Engine {
     }
   }
 
-  private isAgentStopped(runId: string, agentId: string): boolean {
+  /**
+   * Admission gate. An operator stop, a terminal run, cancellation or a closed
+   * engine freezes *future* native work. This is checked only before a new turn
+   * is submitted, never after a turn has already resolved, so a stop cannot
+   * discard a result the provider already produced.
+   */
+  private isAdmissionBlocked(runId: string, agentId: string): boolean {
+    if (this.closed) return true;
+    const run = this.store.getRunRow(runId);
+    if (run === undefined) return true;
+    if (run.stopped === 1) return true;
+    if (run.status === "cancelled" || run.status === "failed") return true;
+    if (run.status === "completed" || run.status === "paused") return true;
+    const agent = this.store.getAgentRow(runId, agentId);
+    if (agent === undefined) return true;
+    return agent.status === "cancelled";
+  }
+
+  /**
+   * Settlement gate. Once a native turn has a known outcome, only a hard stop —
+   * process close, run cancellation or supersede — may drop persisting that
+   * result. An operator stop is deliberately excluded: it delays admission but
+   * lets the already-admitted turn settle so completed work is never lost.
+   */
+  private isAgentSettlingBlocked(runId: string, agentId: string): boolean {
     if (this.closed) return true;
     const run = this.store.getRunRow(runId);
     if (run === undefined) return true;
     if (run.status === "cancelled" || run.status === "failed") return true;
-    if (run.status === "completed" || run.status === "paused") return true;
     const agent = this.store.getAgentRow(runId, agentId);
     if (agent === undefined) return true;
     return agent.status === "cancelled";
@@ -2461,7 +4553,21 @@ export class EngineImpl implements Engine {
       }
     });
 
-    const inflight = this.store.listInflightTurnRows();
+    for (const step of this.store.listRunningPlanStepRows()) {
+      this.markPlanStepInterrupted(
+        step.run_id,
+        step.wave_id,
+        step.step_id,
+        "daemon restarted while the registered handler was in flight",
+      );
+    }
+    const drainInterrupted = this.store.listDrainInterruptedTurnRows(
+      DRAIN_OUTCOME_UNKNOWN,
+    );
+    const inflight = [
+      ...this.store.listInflightTurnRows(),
+      ...drainInterrupted,
+    ];
     for (const turn of inflight) {
       const agent = this.store.getAgentRow(turn.run_id, turn.agent_id);
       if (agent === undefined) continue;
@@ -2578,6 +4684,30 @@ export class EngineImpl implements Engine {
       );
     }
 
+    for (const runId of new Set(drainInterrupted.map((turn) => turn.run_id))) {
+      const run = this.store.getRunRow(runId);
+      if (
+        run?.status !== "paused" ||
+        run.stopped === 1 ||
+        run.error !== DRAIN_PAUSED_RUN
+      )
+        continue;
+      const unresolved = this.store
+        .getAgentRows(runId)
+        .some(
+          (agent) =>
+            agent.status === "interrupted" ||
+            agent.status === "paused" ||
+            agent.blocker !== null,
+        );
+      if (!unresolved)
+        this.store.updateRun(runId, {
+          status: "running",
+          error: null,
+          updated_at: Date.now(),
+        });
+    }
+
     const open = this.store.listOpenRunRows();
     for (const run of open) {
       try {
@@ -2610,6 +4740,8 @@ export class EngineImpl implements Engine {
     reason: string,
   ): void {
     const now = Date.now();
+    const blocker =
+      "unknown effect: the provider outcome could not be confirmed after restart; review before retry";
     this.store.tx(() => {
       this.store.updateTurn(turn.id, {
         state: "interrupted",
@@ -2626,7 +4758,14 @@ export class EngineImpl implements Engine {
       this.store.updateAgent(turn.run_id, turn.agent_id, {
         status: "interrupted",
         error: reason,
+        blocker,
         finished_at: now,
+      });
+      this.recordRecovery(turn, {
+        action: "interrupted",
+        reason,
+        blocker,
+        at: now,
       });
       this.store.updateWave(turn.run_id, turn.wave_id, {
         status: "paused",
@@ -2649,6 +4788,31 @@ export class EngineImpl implements Engine {
         type: "run.paused",
         data: { reason: "restart_unknown_outcome" },
       });
+    });
+  }
+
+  /**
+   * Persist one recovery observation and mirror it for `recovery(id)`. Recovery
+   * evidence survives restarts so an operator can see why a step is held.
+   */
+  private recordRecovery(
+    turn: NonNullable<ReturnType<Store["getTurnRow"]>>,
+    entry: {
+      action: RecoveryItem["action"];
+      reason: string;
+      blocker?: string;
+      at: number;
+    },
+  ): void {
+    this.store.appendRecovery(turn.run_id, {
+      daemon: this.generation,
+      action: entry.action,
+      reason: entry.reason,
+      waveId: turn.wave_id,
+      agentId: turn.agent_id,
+      ...(turn.attempt_id === null ? {} : { attemptId: turn.attempt_id }),
+      ...(entry.blocker === undefined ? {} : { blocker: entry.blocker }),
+      at: entry.at,
     });
   }
 
@@ -2692,6 +4856,7 @@ export class EngineImpl implements Engine {
         this.store.updateAgent(turn.run_id, turn.agent_id, {
           status: "succeeded",
           error: null,
+          blocker: null,
           result_json: toJson({
             status: "succeeded",
             ...(result.text === undefined ? {} : { text: result.text }),
@@ -2726,7 +4891,21 @@ export class EngineImpl implements Engine {
         this.store.updateAgent(turn.run_id, turn.agent_id, {
           status: "interrupted",
           error: reason,
+          blocker: requiresDecision
+            ? "decision pending: the native turn completed but its decision was never made; do not replay the turn"
+            : null,
           finished_at: now,
+        });
+        this.recordRecovery(turn, {
+          action: "interrupted",
+          reason,
+          ...(requiresDecision
+            ? {
+                blocker:
+                  "decision pending: the native turn completed but its decision was never made; do not replay the turn",
+              }
+            : {}),
+          at: now,
         });
         this.store.updateWave(turn.run_id, turn.wave_id, {
           status: "paused",
@@ -2789,6 +4968,38 @@ export class EngineImpl implements Engine {
       });
     });
   }
+}
+
+/** Public receipt shape for one persisted operator action row. */
+function operationReceipt(
+  row: {
+    id: string;
+    run_id: string;
+    kind: string;
+    actor: string;
+    reason: string | null;
+    old_json: string | null;
+    new_json: string | null;
+    at: number;
+  },
+  duplicate: boolean,
+  runId: string,
+): OperationReceipt {
+  return {
+    id: row.id,
+    runId,
+    kind: row.kind as OperatorActionKind,
+    actor: row.actor,
+    ...(row.reason === null ? {} : { reason: row.reason }),
+    at: row.at,
+    ...(row.old_json === null
+      ? {}
+      : { oldValue: fromJson<unknown>(row.old_json, undefined) }),
+    ...(row.new_json === null
+      ? {}
+      : { newValue: fromJson<unknown>(row.new_json, undefined) }),
+    duplicate,
+  };
 }
 
 function validateRunId(id: unknown): string {

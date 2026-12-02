@@ -1,92 +1,22 @@
 import { Command, CommanderError, Option } from "commander";
 import type { ParsedArgs } from "./args";
+import {
+  COMMAND_OPTION_DEFINITIONS,
+  GLOBAL_OPTION_DEFINITIONS,
+  type CliOptionDefinition,
+} from "./commands";
 import { UsageError } from "./errors";
 
 /**
  * Commander is the single source of truth for option syntax and command
- * routing. The option definitions below describe the public CLI surface; the
- * helpers convert Commander's parse result back into the small
- * `ParsedArgs` shape the command implementations consume.
+ * routing. The option definitions live in `commands.ts` next to the help text,
+ * so a flag can never be parsed without being documented. The helpers below
+ * convert Commander's parse result back into the small `ParsedArgs` shape the
+ * command implementations consume.
  */
 
-export interface CliOptionDefinition {
-  readonly name: string;
-  readonly short?: string;
-  readonly value?: boolean;
-}
-
-export const GLOBAL_OPTION_DEFINITIONS: readonly CliOptionDefinition[] = [
-  { name: "config", short: "c", value: true },
-  { name: "profile", short: "p", value: true },
-  { name: "socket", short: "s", value: true },
-  { name: "state-dir", value: true },
-  { name: "json", short: "j" },
-  { name: "compact" },
-  { name: "quiet", short: "q" },
-  { name: "help", short: "h" },
-  { name: "version", short: "V" },
-];
-
-export const COMMAND_OPTION_DEFINITIONS: Readonly<
-  Record<string, readonly CliOptionDefinition[]>
-> = {
-  serve: [],
-  run: [],
-  runs: [{ name: "limit", value: true }],
-  status: [],
-  watch: [
-    { name: "after", value: true },
-    { name: "agent", value: true },
-    { name: "timeout", value: true },
-    { name: "interval", value: true },
-    { name: "once" },
-    { name: "follow", short: "f" },
-  ],
-  attach: [
-    { name: "after", value: true },
-    { name: "agent", value: true },
-    { name: "timeout", value: true },
-    { name: "interval", value: true },
-    { name: "delivery", value: true },
-    { name: "once" },
-    { name: "follow", short: "f" },
-    { name: "interactive" },
-  ],
-  append: [
-    { name: "json", short: "j", value: true },
-    { name: "file", value: true },
-    { name: "plan", value: true },
-    { name: "wait" },
-  ],
-  send: [
-    { name: "message", short: "m", value: true },
-    { name: "prompt", value: true },
-    { name: "from-run", value: true },
-    { name: "delivery", value: true },
-    { name: "message-id", value: true },
-    { name: "stdin" },
-  ],
-  seal: [],
-  cancel: [],
-  resume: [{ name: "message", short: "m", value: true }],
-  providers: [],
-  doctor: [{ name: "no-provider" }, { name: "require-server" }],
-  limits: [{ name: "group", value: true }],
-  board: [
-    { name: "cwd", value: true },
-    { name: "limit", value: true },
-    { name: "run", value: true },
-    { name: "agent", value: true },
-    { name: "state", value: true },
-    { name: "dependency", value: true },
-    { name: "reason", value: true },
-    { name: "evidence", value: true },
-  ],
-  output: [
-    { name: "to", value: true },
-    { name: "out", value: true },
-  ],
-};
+export type { CliOptionDefinition } from "./commands";
+export { COMMAND_OPTION_DEFINITIONS } from "./commands";
 
 const SHORT_ALIASES = new Map<string, string>();
 for (const definition of [

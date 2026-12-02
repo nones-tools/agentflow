@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-core",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "AgentFlow contracts, durable store, scheduler, quotas and local JSON RPC",
   "type": "module",
   "main": "./src/index.ts",
@@ -16,6 +16,16 @@
       "types": "./src/types.ts",
       "import": "./src/types.ts",
       "default": "./src/types.ts"
+    },
+    "./inspection": {
+      "types": "./src/inspection.ts",
+      "import": "./src/inspection.ts",
+      "default": "./src/inspection.ts"
+    },
+    "./artifact-history": {
+      "types": "./src/artifact-history.ts",
+      "import": "./src/artifact-history.ts",
+      "default": "./src/artifact-history.ts"
     }
   },
   "files": [

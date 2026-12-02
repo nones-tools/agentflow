@@ -2,17 +2,29 @@ import type { Socket } from "bun";
 import { AgentFlowError } from "./errors";
 import { sleep } from "./json";
 import { JsonLines, JsonLineWriter } from "./jsonl-socket";
-import type { RpcResponse } from "./protocol";
 import type {
+  AmendRunPayload,
+  DrainOptions,
+  DrainReport,
+  RpcResponse,
+} from "./protocol";
+import type {
+  AmendPreview,
   AppendRequest,
   ArtifactOutput,
   Client,
   ClientEventsOptions,
   ClientOptions,
+  ContinueRunOptions,
   EngineEvent,
+  LimitRunOptions,
   LimitsSnapshot,
   MessageSnapshot,
+  OperationReceipt,
+  PauseRunOptions,
+  RecoveryItem,
   ResumeOptions,
+  RetryRunOptions,
   RunRequest,
   RunSnapshot,
   SendOptions,
@@ -155,6 +167,74 @@ class ClientImpl implements Client {
 
   async output(id: string, artifactId: string): Promise<ArtifactOutput> {
     return this.call<ArtifactOutput>("output", { id, artifactId });
+  }
+
+  async pauseRun(
+    id: string,
+    options: PauseRunOptions = {},
+  ): Promise<OperationReceipt> {
+    return this.call<OperationReceipt>("pauseRun", { id, ...options });
+  }
+
+  async continueRun(
+    id: string,
+    options: ContinueRunOptions = {},
+  ): Promise<OperationReceipt> {
+    return this.call<OperationReceipt>("continueRun", { id, ...options });
+  }
+
+  async limitRun(
+    id: string,
+    maxConcurrent: number,
+    options: LimitRunOptions = {},
+  ): Promise<OperationReceipt> {
+    return this.call<OperationReceipt>("limitRun", {
+      id,
+      maxConcurrent,
+      ...options,
+    });
+  }
+
+  async retryRun(
+    id: string,
+    options: RetryRunOptions = {},
+  ): Promise<OperationReceipt> {
+    return this.call<OperationReceipt>("retryRun", { id, ...options });
+  }
+
+  async amendRun(
+    id: string,
+    amendment: AmendRunPayload,
+  ): Promise<AmendPreview> {
+    return this.call<AmendPreview>("amendRun", {
+      id,
+      amendment: {
+        input: amendment.input,
+        ...(amendment.strategy === undefined
+          ? {}
+          : { strategy: amendment.strategy }),
+        ...(amendment.newRunId === undefined
+          ? {}
+          : { newRunId: amendment.newRunId }),
+        ...(amendment.apply === undefined ? {} : { apply: amendment.apply }),
+        ...operatorOptionsOf(amendment),
+      },
+    });
+  }
+
+  async operations(id: string): Promise<OperationReceipt[]> {
+    return this.call<OperationReceipt[]>("operations", { id });
+  }
+
+  async recovery(id: string): Promise<RecoveryItem[]> {
+    return this.call<RecoveryItem[]>("recovery", { id });
+  }
+
+  async drain(options: DrainOptions = {}): Promise<DrainReport> {
+    return this.call<DrainReport>(
+      "drain",
+      options.graceMs === undefined ? {} : { graceMs: options.graceMs },
+    );
   }
 
   async close(): Promise<void> {
@@ -313,4 +393,15 @@ class ClientImpl implements Client {
     }
     this.pending.clear();
   }
+}
+
+/** Copies only the shared operator fields that were actually provided. */
+function operatorOptionsOf(
+  options: PauseRunOptions,
+): Pick<PauseRunOptions, "actionId" | "actor" | "reason"> {
+  return {
+    ...(options.actionId === undefined ? {} : { actionId: options.actionId }),
+    ...(options.actor === undefined ? {} : { actor: options.actor }),
+    ...(options.reason === undefined ? {} : { reason: options.reason }),
+  };
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  extractActiveCatalogue,
   assistantMessagesForScope,
   classifyRateLimit,
   extractModelListing,
@@ -314,4 +315,28 @@ describe("rate limits and catalogue parsing", () => {
       models: [],
     });
   });
+});
+
+test("active catalogue keeps exact model IDs and excludes disconnected providers", () => {
+  const catalogue = extractActiveCatalogue({
+    data: [
+      {
+        id: "connected",
+        connected: true,
+        models: { worker: { name: "Worker" } },
+      },
+      {
+        id: "public",
+        connected: false,
+        models: { example: { name: "Public" } },
+      },
+    ],
+  });
+  expect(catalogue.shape).toBe("known");
+  expect(
+    catalogue.providers.map((provider) =>
+      provider.models.map((model) => model.id),
+    ),
+  ).toEqual([["connected/worker"]]);
+  expect(catalogue.unconnected).toEqual(["public"]);
 });
