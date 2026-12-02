@@ -4,12 +4,9 @@ AgentFlow is a local Bun/TypeScript control plane for running validated
 multi-agent plans against a local provider adapter. The npm package
 `@nones/agentflow` provides the `agentflow` command.
 
-> Status: all seven packages below were first published at `0.1.0`; newer
-> patch releases may still be pending. The checked-out source is the
-> authoritative description of this workspace and can be ahead of npm. Each
-> Bun workspace is a separate package with its own version and can be released
-> independently, so check the version npm installs rather than assuming this
-> checkout and the registry match. See [docs/release.md](docs/release.md).
+Each Bun workspace is a separate npm package with its own release. Check the
+version npm installs when using this README with an earlier release. See
+[docs/release.md](docs/release.md) for package verification and publication.
 
 | Workspace                                                  | Responsibility                                                                           |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -19,6 +16,7 @@ multi-agent plans against a local provider adapter. The npm package
 | `strategy/workflow` (`@nones/agentflow-strategy-workflow`) | wave-based workflow strategy                                                             |
 | `strategy/goal` (`@nones/agentflow-strategy-goal`)         | same-session goal strategy                                                               |
 | `providers/opencode` (`@nones/agentflow-opencode`)         | OpenCode local service/profile adapter                                                   |
+| `providers/codex` (`@nones/agentflow-codex`)               | Codex CLI and app-server adapter                                                         |
 | `modules/beads` (`@nones/agentflow-beads`)                 | local Beads board integration and optional AgentFlow server module                       |
 
 The root `package.json` declares the workspace globs (`apps/*`, `strategy/*`,
@@ -28,13 +26,13 @@ argument parsing.
 ## Documentation
 
 - [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
-- [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates (0.2, partly proposed).
+- [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates.
 - [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.
 - [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
 - [docs/release.md](docs/release.md) — per-package verification, dry-runs and the release workflow.
 - [test/README.md](test/README.md) — the offline, deterministic test harness.
 - [skills/README.md](skills/README.md) — installable agent instructions for workflows, Beads and custom modules.
-- Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [OpenCode provider](providers/opencode/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
+- Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [OpenCode provider](providers/opencode/README.md), [Codex provider](providers/codex/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, contribution paths and test-data rules.
 
 Bun development from the repository root:
