@@ -1277,7 +1277,18 @@ suite("workflow operations process acceptance (synthetic provider)", () => {
         "the in-flight step settles after the operator stop",
       );
       expect(settled.state).toBe("succeeded");
-      expectTerminalStep(await sqliteSteps(daemon, runId), "drain-slow");
+      await waitFor(
+        async () =>
+          (await sqliteSteps(daemon, runId)).find(
+            (step) =>
+              step.agent_id === "drain-slow" && step.status === "succeeded",
+          ),
+        {
+          timeoutMs: EVIDENCE_TIMEOUT_MS,
+          intervalMs: 50,
+          label: "strategy persists the stopped run's in-flight result",
+        },
+      );
       expect((await submissions(daemon, "drain-slow")).length).toBe(1);
 
       // 4. No queued admission: the second step was never submitted, and the
