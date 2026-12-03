@@ -61,6 +61,7 @@ function setup(
     profiles?: Profile[];
     stateDir?: string;
     handlers?: EngineOptions["handlers"];
+    strategies?: Strategy[];
   } = {},
 ): {
   engine: Engine;
@@ -77,7 +78,7 @@ function setup(
     profiles,
     defaultProfile: profiles[0]?.id ?? "default",
     adapters: [adapter],
-    strategies: [planStrategy()],
+    strategies: options.strategies ?? [planStrategy()],
     handlers: options.handlers,
   };
   const engine = createEngine(engineOptions);
@@ -372,6 +373,317 @@ describe("operator lifecycle", () => {
     expect(
       second.engine.events(started.id).some((e) => e.type === "run.stopped"),
     ).toBe(true);
+  });
+
+  it("requeues a persisted follow-up after a real stop and continues without resume", async () => {
+    const adapter = new FakeAdapter();
+    adapter.openHandler = () => "native-1";
+    adapter.turnHandler = (request) => {
+      request.onReceipt?.(`receipt-${request.turnId}`, "native-1");
+      return { status: "succeeded", text: `done:${request.prompt}` };
+    };
+    let decisions = 0;
+    let first: ReturnType<typeof setup>;
+    const strategy: Strategy = {
+      id: "goal",
+      compile(input) {
+        return input as RunPlan;
+      },
+      async decide() {
+        decisions += 1;
+        if (decisions === 1) {
+          // The stop lands after the native turn settled but before the
+          // follow-up admission, so a known checkpoint exists without a turn.
+          await first.engine.pauseRun("run_follow_up", {
+            actionId: "op_stop_between_turns",
+          });
+          return { status: "continue", prompt: "follow-up prompt" };
+        }
+        return { status: "complete", reason: "done" };
+      },
+    };
+    const runId = "run_follow_up";
+    first = setup({ adapter, strategies: [strategy] });
+    await first.engine.ready();
+    await first.engine.start({
+      strategy: "goal",
+      id: runId,
+      input: {
+        sealed: true,
+        waves: [{ id: "w1", agents: [agent("goal", first.stateDir)] }],
+      } satisfies RunPlan,
+    });
+    await waitFor(
+      () => first.engine.status(runId),
+      (snapshot) =>
+        snapshot.stopped === true &&
+        snapshot.agents[0]?.turns === 1 &&
+        snapshot.agents[0]?.status === "pending",
+      { label: "follow-up checkpoint requeued on stop" },
+    );
+    await first.engine.close();
+
+    const seeded = new Store(`${first.stateDir}/state.db`);
+    const checkpoint = seeded.getAgentRow(runId, "goal");
+    expect(checkpoint?.next_prompt).toBe("follow-up prompt");
+    expect(checkpoint?.session_id).toBe("native-1");
+    expect(seeded.getTurnRows(runId, "goal")).toHaveLength(1);
+    // Restore the exact durable row a hard crash in the checkpoint window
+    // leaves: running agent, succeeded turn, follow-up and session persisted.
+    seeded.updateAgent(runId, "goal", {
+      status: "running",
+      started_at: Date.now(),
+      finished_at: null,
+    });
+    seeded.close();
+
+    const second = setup({
+      adapter,
+      stateDir: first.stateDir,
+      strategies: [strategy],
+    });
+    await second.engine.ready();
+    const turnsBeforeContinue = adapter.turns.length;
+    const recovered = await waitFor(
+      () => second.engine.status(runId),
+      (snapshot) => snapshot.agents[0]?.status === "pending",
+      { label: "restart requeues the durable follow-up" },
+    );
+    expect(recovered.stopped).toBe(true);
+    expect(adapter.turns.length).toBe(turnsBeforeContinue);
+    expect(
+      second.engine
+        .events(runId)
+        .some(
+          (event) =>
+            event.type === "agent.recovered" &&
+            (event.data as { action?: string } | undefined)?.action ===
+              "requeued_follow_up",
+        ),
+    ).toBe(true);
+
+    await second.engine.continueRun(runId, {
+      actionId: "op_continue_between_turns",
+    });
+    const finished = await waitFor(
+      () => second.engine.status(runId),
+      (snapshot) => snapshot.status === "completed",
+      { label: "follow-up admitted after continue" },
+    );
+    expect(finished.agents[0]?.turns).toBe(2);
+    expect(adapter.opens).toHaveLength(1);
+    expect(adapter.turns).toHaveLength(2);
+    expect(adapter.turns[0]?.prompt).toBe("prompt goal");
+    expect(adapter.turns[1]?.prompt).toBe("follow-up prompt");
+    expect(adapter.turns[0]?.sessionId).toBe("native-1");
+    expect(adapter.turns[1]?.sessionId).toBe("native-1");
+
+    await second.engine.close();
+    const finalStore = new Store(`${second.stateDir}/state.db`);
+    const turns = finalStore.getTurnRows(runId, "goal");
+    finalStore.close();
+    // The first native turn was settled once and never replayed, and each
+    // native turn on the shared session kept its own receipt.
+    expect(turns.map((turn) => turn.state)).toEqual(["succeeded", "succeeded"]);
+    expect(turns[0]?.receipt).not.toBeNull();
+    expect(turns[1]?.receipt).not.toBeNull();
+    expect(turns[0]?.receipt).not.toBe(turns[1]?.receipt);
+    expect(turns.map((turn) => turn.session_id)).toEqual([
+      "native-1",
+      "native-1",
+    ]);
+  });
+
+  it("continues a same-process stop between turns without a resume", async () => {
+    const adapter = new FakeAdapter();
+    adapter.openHandler = () => "native-same";
+    adapter.turnHandler = (request) => {
+      request.onReceipt?.(`receipt-${request.turnId}`, "native-same");
+      return { status: "succeeded", text: `done:${request.prompt}` };
+    };
+    let decisions = 0;
+    let engineRef: ReturnType<typeof setup>;
+    const strategy: Strategy = {
+      id: "goal",
+      compile(input) {
+        return input as RunPlan;
+      },
+      async decide() {
+        decisions += 1;
+        if (decisions === 1) {
+          await engineRef.engine.pauseRun("run_same_process", {
+            actionId: "op_stop_same_process",
+          });
+          return { status: "continue", prompt: "same-process follow-up" };
+        }
+        return { status: "complete", reason: "done" };
+      },
+    };
+    const runId = "run_same_process";
+    engineRef = setup({ adapter, strategies: [strategy] });
+    await engineRef.engine.ready();
+    await engineRef.engine.start({
+      strategy: "goal",
+      id: runId,
+      input: {
+        sealed: true,
+        waves: [{ id: "w1", agents: [agent("goal", engineRef.stateDir)] }],
+      } satisfies RunPlan,
+    });
+    await waitFor(
+      () => engineRef.engine.status(runId),
+      (snapshot) =>
+        snapshot.stopped === true &&
+        snapshot.agents[0]?.turns === 1 &&
+        snapshot.agents[0]?.status === "pending",
+      { label: "same-process follow-up requeued on stop" },
+    );
+
+    await engineRef.engine.continueRun(runId, {
+      actionId: "op_continue_same_process",
+    });
+    const finished = await waitFor(
+      () => engineRef.engine.status(runId),
+      (snapshot) => snapshot.status === "completed",
+      { label: "same-process continue admits the follow-up" },
+    );
+    expect(finished.agents[0]?.turns).toBe(2);
+    expect(adapter.opens).toHaveLength(1);
+    expect(adapter.turns.map((turn) => turn.prompt)).toEqual([
+      "prompt goal",
+      "same-process follow-up",
+    ]);
+    expect(adapter.turns.map((turn) => turn.sessionId)).toEqual([
+      "native-same",
+      "native-same",
+    ]);
+  });
+
+  it("does not bypass an earlier blocked wave when requeueing a follow-up", async () => {
+    const adapter = new FakeAdapter();
+    adapter.turnHandler = (request) =>
+      request.agent.id === "bad"
+        ? { status: "failed", error: "boom" }
+        : { status: "succeeded", text: "should not run" };
+    const runId = "run_blocked_wave";
+    const first = setup({ adapter });
+    await first.engine.ready();
+    await first.engine.start({
+      strategy: "plan",
+      id: runId,
+      input: {
+        sealed: true,
+        waves: [
+          { id: "w1", agents: [agent("bad", first.stateDir)] },
+          { id: "w2", agents: [agent("later", first.stateDir)] },
+        ],
+      } satisfies RunPlan,
+    });
+    await waitFor(
+      () => first.engine.status(runId),
+      (snapshot) => snapshot.status === "failed",
+      { label: "first wave failed" },
+    );
+    await first.engine.close();
+    const turnsBefore = adapter.turns.length;
+
+    // Put the later agent in the crashed-between-turns shape behind a blocked
+    // earlier wave: succeeded native turn plus a persisted follow-up.
+    const seeded = new Store(`${first.stateDir}/state.db`);
+    seeded.updateRun(runId, { status: "running", error: null });
+    seeded.updateWave(runId, "w2", { status: "running" });
+    seeded.updateAgent(runId, "later", {
+      status: "running",
+      session_id: "native-later",
+      next_prompt: "blocked follow-up",
+    });
+    seeded.insertTurn({
+      id: "turn_later_1",
+      runId,
+      waveId: "w2",
+      agentId: "later",
+      number: 1,
+      prompt: "prompt later",
+      sessionId: "native-later",
+      createdAt: Date.now(),
+    });
+    seeded.updateTurn("turn_later_1", {
+      state: "succeeded",
+      receipt: "receipt-later-1",
+      finished_at: Date.now(),
+    });
+    seeded.close();
+
+    const second = setup({ adapter, stateDir: first.stateDir });
+    await second.engine.ready();
+    const settled = await waitFor(
+      () => second.engine.status(runId),
+      (snapshot) =>
+        snapshot.waves.find((wave) => wave.id === "w2")?.status === "blocked",
+      { label: "later wave stays blocked" },
+    );
+    expect(settled.agents.find((entry) => entry.id === "later")?.status).toBe(
+      "pending",
+    );
+    expect(adapter.turns.length).toBe(turnsBefore);
+  });
+
+  it("keeps a succeeded turn without a follow-up checkpoint interrupted", async () => {
+    const adapter = new FakeAdapter();
+    const runId = "run_no_checkpoint";
+    const first = setup({ adapter });
+    await first.engine.ready();
+    await first.engine.start({
+      strategy: "plan",
+      id: runId,
+      input: {
+        sealed: true,
+        waves: [{ id: "w1", agents: [agent("a", first.stateDir)] }],
+      } satisfies RunPlan,
+    });
+    await waitFor(
+      () => first.engine.status(runId),
+      (snapshot) => snapshot.status === "completed",
+      { label: "single turn completed" },
+    );
+    await first.engine.close();
+    const turnsBefore = adapter.turns.length;
+
+    const seeded = new Store(`${first.stateDir}/state.db`);
+    seeded.updateRun(runId, { status: "running", error: null });
+    seeded.updateWave(runId, "w1", { status: "running" });
+    seeded.updateAgent(runId, "a", {
+      status: "running",
+      next_prompt: null,
+      finished_at: null,
+    });
+    seeded.close();
+
+    const second = setup({ adapter, stateDir: first.stateDir });
+    await second.engine.ready();
+    const recovered = await waitFor(
+      () => second.engine.status(runId),
+      (snapshot) => snapshot.agents[0]?.status === "interrupted",
+      { label: "decision without checkpoint stays interrupted" },
+    );
+    expect(recovered.status).toBe("paused");
+    expect(adapter.turns.length).toBe(turnsBefore);
+    expect(
+      second.engine
+        .events(runId)
+        .some(
+          (event) =>
+            event.type === "agent.interrupted" &&
+            (event.data as { reason?: string } | undefined)?.reason ===
+              "restart_decision_interrupted",
+        ),
+    ).toBe(true);
+
+    // Continue alone must not reinterpret the unknown decision as replayable.
+    await second.engine.continueRun(runId, { actionId: "op_continue_no_cp" });
+    await delay(30);
+    expect(adapter.turns.length).toBe(turnsBefore);
+    expect(second.engine.status(runId).agents[0]?.status).toBe("interrupted");
   });
 
   it("bounds admission by a per-run ceiling and continues the whole run", async () => {

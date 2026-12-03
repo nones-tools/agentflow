@@ -127,8 +127,9 @@ duplicated or silently lost side effect.
    records evidence before a new attempt starts. Unknown work never becomes a
    silent retry.
 5. Finished results, artifacts, session IDs and ordering are preserved across
-   restart. Eligible queued work continues only if the operator did not stop
-   the run.
+   restart. A Goal with a saved follow-up resumes from that checkpoint in its
+   existing provider session. If the run was stopped by an operator, use
+   `continue <run>` to admit the follow-up and subsequent waves.
 6. Durable plans resume from the persisted plan and registered handlers.
    Recovery never re-runs a legacy script's top-level code.
 

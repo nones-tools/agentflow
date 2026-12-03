@@ -2791,7 +2791,8 @@ export class EngineImpl implements Engine {
       if (
         run === undefined ||
         TERMINAL_RUN.has(run.status) ||
-        run.status === "paused"
+        run.status === "paused" ||
+        run.stopped === 1
       ) {
         return;
       }
@@ -3133,14 +3134,18 @@ export class EngineImpl implements Engine {
       });
     }
 
+    // `next_prompt` is the durable strategy follow-up checkpoint. Read it as a
+    // provisional prompt only; it is consumed inside the admission transaction
+    // so a stop or crash before admission never loses the follow-up.
     let prompt = agent.next_prompt ?? spec.prompt;
-    if (agent.next_prompt !== null) {
-      this.store.updateAgent(runId, agentId, { next_prompt: null });
-    }
     let rateLimitAttempts = 0;
 
     while (!this.closed) {
-      if (this.draining() || this.isAdmissionBlocked(runId, agentId)) return;
+      if (this.draining()) return;
+      if (this.isAdmissionBlocked(runId, agentId)) {
+        this.requeueStrandedFollowUp(runId, agentId);
+        return;
+      }
       const currentAgent = this.store.getAgentRow(runId, agentId);
       if (currentAgent === undefined) return;
       const currentRun = this.store.getRunRow(runId);
@@ -3167,6 +3172,7 @@ export class EngineImpl implements Engine {
             reason: "quota group is missing",
           });
         } else if (ceiling.reason === "stopped") {
+          this.requeueStrandedFollowUp(runId, agentId);
           return;
         }
         return;
@@ -3174,8 +3180,8 @@ export class EngineImpl implements Engine {
 
       const turnId = newId("turn");
       const turnNumber = currentAgent.turns + 1;
-      const session =
-        this.store.getAgentRow(runId, agentId)?.session_id ?? sessionId;
+      const admissionAgent = this.store.getAgentRow(runId, agentId);
+      const session = admissionAgent?.session_id ?? sessionId;
       if (session === null) {
         this.store.releaseQuota(group);
         this.markAgent(currentAgent, "interrupted", {
@@ -3183,6 +3189,9 @@ export class EngineImpl implements Engine {
         });
         return;
       }
+      // The durable follow-up wins over the in-memory prompt and is cleared in
+      // this same transaction as the next admission.
+      const turnPrompt = admissionAgent?.next_prompt ?? prompt;
 
       try {
         this.store.tx(() => {
@@ -3192,7 +3201,7 @@ export class EngineImpl implements Engine {
             waveId: currentAgent.wave_id,
             agentId,
             number: turnNumber,
-            prompt,
+            prompt: turnPrompt,
             sessionId: session,
             createdAt: Date.now(),
           });
@@ -3224,6 +3233,7 @@ export class EngineImpl implements Engine {
         this.store.releaseQuota(group);
         throw error;
       }
+      prompt = turnPrompt;
 
       const controller = new AbortController();
       this.turnHandles.set(turnId, { runId, controller });
@@ -4588,6 +4598,73 @@ export class EngineImpl implements Engine {
     return agent.status === "cancelled";
   }
 
+  /**
+   * Requeue an agent whose last durable turn succeeded while its strategy
+   * follow-up is already persisted. The provider effect is known (the turn and
+   * its receipt settled), so this is a durable checkpoint, not a replay. The
+   * prompt and provider session stay persisted and `next_prompt` is consumed
+   * only by the next admission transaction. A persisted operator stop is never
+   * cleared here, so it still gates admission through the scheduler.
+   */
+  private requeueDurableFollowUp(
+    runId: string,
+    agent: {
+      id: string;
+      wave_id: string;
+      session_id: string | null;
+      next_prompt: string | null;
+    },
+    reason: string,
+    eventType: "agent.recovered" | "agent.requeued",
+  ): boolean {
+    if (agent.session_id === null) return false;
+    const nextPrompt = agent.next_prompt;
+    if (nextPrompt === null || nextPrompt.trim() === "") return false;
+    const last = this.store.getTurnRows(runId, agent.id).at(-1);
+    if (last === undefined || last.state !== "succeeded") return false;
+    // An admitted or running turn has an unknown effect: never requeue over it.
+    if (
+      this.store
+        .listInflightTurnRows(runId)
+        .some((turn) => turn.agent_id === agent.id)
+    )
+      return false;
+    this.store.tx(() => {
+      this.store.updateAgent(runId, agent.id, {
+        status: "pending",
+        error: null,
+        started_at: null,
+        finished_at: null,
+      });
+      this.store.emit({
+        runId,
+        waveId: agent.wave_id,
+        agentId: agent.id,
+        type: eventType,
+        data: { action: "requeued_follow_up", reason },
+      });
+    });
+    return true;
+  }
+
+  /**
+   * The executeAgent owner found a persisted follow-up while a durable
+   * operator stop blocked the next admission. Requeue that known checkpoint so
+   * the `running` row is not stranded, without touching the stop itself.
+   */
+  private requeueStrandedFollowUp(runId: string, agentId: string): void {
+    if (this.closed) return;
+    if (this.store.getRunRow(runId)?.stopped !== 1) return;
+    const agent = this.store.getAgentRow(runId, agentId);
+    if (agent === undefined || agent.status !== "running") return;
+    this.requeueDurableFollowUp(
+      runId,
+      agent,
+      "operator stopped the run between turns",
+      "agent.requeued",
+    );
+  }
+
   private getRunAbort(runId: string): AbortController {
     let controller = this.runAborts.get(runId);
     if (controller === undefined) {
@@ -4723,6 +4800,20 @@ export class EngineImpl implements Engine {
         continue;
       }
       if (last.state === "succeeded") {
+        // The strategy decision was made durable as a nonempty `next_prompt`
+        // only after the native turn succeeded, so this is a known checkpoint
+        // and the follow-up may be admitted. Without that checkpoint the
+        // decision is unknown: keep the hold and never resubmit the turn.
+        if (
+          this.requeueDurableFollowUp(
+            agent.run_id,
+            agent,
+            "turn succeeded with a persisted strategy follow-up",
+            "agent.recovered",
+          )
+        ) {
+          continue;
+        }
         // The native turn succeeded but the strategy decision was not made
         // durable before the restart. Do not submit another native turn.
         this.pauseRecoveredAgent(

@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-strategy-workflow",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Wave-based AgentFlow workflow strategy",
   "type": "module",
   "main": "./src/index.ts",

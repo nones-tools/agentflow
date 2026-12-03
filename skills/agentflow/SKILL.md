@@ -110,6 +110,7 @@ From separate worktrees, pass the same absolute `--project` directory on both si
   `--json` and record the last cursor so a reconnect resumes exactly.
 - Pause a whole run with `agentflow stop <run>`; it drains admitted steps and
   survives a daemon restart. Continue it later with `agentflow continue <run>`.
+  A Goal with a saved follow-up continues in the existing provider session.
   A cancelled run is terminal; there is no continue for it.
 - Before trusting a resumed run, check `inspect` for any `interrupted` or
   `blocked` step and read the `logs` restart entries. Unknown effects are not

@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-beads",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Narrow local Beads board integration and optional AgentFlow server module",
   "type": "module",
   "main": "./src/index.ts",
