@@ -2,6 +2,8 @@ import type {
   AgentDefaults,
   AgentFlowModule,
   PlanHandler,
+  PresentationConfiguration,
+  PresentationSection,
   ProviderAdapter,
   Strategy,
 } from "@nones/agentflow-core";
@@ -93,6 +95,12 @@ export interface CliConfig {
   agentDefaults?: AgentDefaults;
   /** Named subagent presets, selected explicitly by `preset` in a script. */
   subagents?: Record<string, AgentDefaults>;
+  /**
+   * Presentation metadata keyed by strategy ID. Data only; it never changes
+   * compilation or execution. A higher layer overrides only the fields it sets,
+   * and a `sections` array replaces the earlier array.
+   */
+  presentationConfiguration?: Record<string, PresentationConfiguration>;
   profiles: Record<string, ConfigProfile>;
   defaultProfile?: StringReference;
   stateDir?: StringReference;
@@ -382,6 +390,13 @@ export function validateConfig(value: unknown, source = "<config>"): CliConfig {
     input.subagents === undefined
       ? undefined
       : validateSubagents(input.subagents, source);
+  const presentationConfiguration =
+    input.presentationConfiguration === undefined
+      ? undefined
+      : validatePresentationConfiguration(
+          input.presentationConfiguration,
+          source,
+        );
 
   if (
     input.defaultProfile !== undefined &&
@@ -435,6 +450,9 @@ export function validateConfig(value: unknown, source = "<config>"): CliConfig {
     ...(input as CliConfig),
     ...(agentDefaults === undefined ? {} : { agentDefaults }),
     ...(subagents === undefined ? {} : { subagents }),
+    ...(presentationConfiguration === undefined
+      ? {}
+      : { presentationConfiguration }),
     profiles,
     ...(server ? { server } : {}),
   };
@@ -590,6 +608,183 @@ function validateSubagents(
     result[name] = validateAgentDefaultsValue(raw, `subagents.${name}`, source);
   }
   return result;
+}
+
+const PRESENTATION_LAYOUTS: ReadonlySet<string> = new Set([
+  "workflow",
+  "agents",
+  "goals",
+]);
+
+const PRESENTATION_SECTION_KINDS: ReadonlySet<string> = new Set([
+  "overview",
+  "timeline",
+  "agents",
+  "goals",
+  "tasks",
+  "activity",
+  "diagnostics",
+  "artifacts",
+  "module",
+]);
+
+const PRESENTATION_ENTRY_FIELDS: ReadonlySet<string> = new Set([
+  "title",
+  "layout",
+  "sections",
+]);
+
+const PRESENTATION_SECTION_FIELDS: ReadonlySet<string> = new Set([
+  "id",
+  "title",
+  "kind",
+  "module",
+]);
+
+/**
+ * Validate the per-strategy presentation map as data. The contract is
+ * intentionally small: unknown fields are rejected so a typo cannot silently
+ * change what the UI resolves.
+ */
+function validatePresentationConfiguration(
+  value: unknown,
+  source: string,
+): Record<string, PresentationConfiguration> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(
+      `config ${source}: "presentationConfiguration" must be an object keyed by strategy ID`,
+    );
+  }
+  const result: Record<string, PresentationConfiguration> = {};
+  for (const [strategyId, raw] of Object.entries(value)) {
+    if (strategyId.trim() === "") {
+      throw new ConfigError(
+        `config ${source}: "presentationConfiguration" strategy IDs must be non-empty`,
+      );
+    }
+    if (strategyId === "__proto__") {
+      throw new ConfigError(
+        `config ${source}: "presentationConfiguration" strategy ID ${strategyId} is not valid`,
+      );
+    }
+    result[strategyId] = validatePresentationEntry(
+      raw,
+      `presentationConfiguration.${strategyId}`,
+      source,
+    );
+  }
+  return result;
+}
+
+function validatePresentationEntry(
+  value: unknown,
+  path: string,
+  source: string,
+): PresentationConfiguration {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`config ${source}: ${path} must be an object`);
+  }
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!PRESENTATION_ENTRY_FIELDS.has(key)) {
+      throw new ConfigError(
+        `config ${source}: ${path}.${key} is not a supported presentation field`,
+      );
+    }
+  }
+  if (
+    raw.title !== undefined &&
+    (typeof raw.title !== "string" || raw.title.trim() === "")
+  ) {
+    throw new ConfigError(
+      `config ${source}: ${path}.title must be a non-empty string`,
+    );
+  }
+  if (
+    raw.layout !== undefined &&
+    (typeof raw.layout !== "string" || !PRESENTATION_LAYOUTS.has(raw.layout))
+  ) {
+    throw new ConfigError(
+      `config ${source}: ${path}.layout must be "workflow", "agents" or "goals"`,
+    );
+  }
+  let sections: PresentationConfiguration["sections"];
+  if (raw.sections !== undefined) {
+    if (!Array.isArray(raw.sections)) {
+      throw new ConfigError(
+        `config ${source}: ${path}.sections must be an array`,
+      );
+    }
+    sections = raw.sections.map((section, index) =>
+      validatePresentationSection(
+        section,
+        `${path}.sections[${index}]`,
+        source,
+      ),
+    );
+    if (new Set(sections.map(({ id }) => id)).size !== sections.length) {
+      throw new ConfigError(
+        `config ${source}: ${path}.sections must have unique IDs`,
+      );
+    }
+  }
+  return {
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+    ...(typeof raw.layout === "string"
+      ? { layout: raw.layout as PresentationConfiguration["layout"] }
+      : {}),
+    ...(sections === undefined ? {} : { sections }),
+  };
+}
+
+function validatePresentationSection(
+  value: unknown,
+  path: string,
+  source: string,
+): PresentationSection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`config ${source}: ${path} must be an object`);
+  }
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!PRESENTATION_SECTION_FIELDS.has(key)) {
+      throw new ConfigError(
+        `config ${source}: ${path}.${key} is not a supported section field`,
+      );
+    }
+  }
+  if (typeof raw.id !== "string" || raw.id.trim() === "") {
+    throw new ConfigError(
+      `config ${source}: ${path}.id must be a non-empty string`,
+    );
+  }
+  if (typeof raw.title !== "string" || raw.title.trim() === "") {
+    throw new ConfigError(
+      `config ${source}: ${path}.title must be a non-empty string`,
+    );
+  }
+  if (
+    typeof raw.kind !== "string" ||
+    !PRESENTATION_SECTION_KINDS.has(raw.kind)
+  ) {
+    throw new ConfigError(
+      `config ${source}: ${path}.kind is not a supported section kind`,
+    );
+  }
+  if (
+    (raw.kind === "module" || raw.module !== undefined) &&
+    (typeof raw.module !== "string" || raw.module.trim() === "")
+  ) {
+    throw new ConfigError(
+      `config ${source}: ${path}.module must be a non-empty string`,
+    );
+  }
+  return {
+    id: raw.id,
+    title: raw.title,
+    kind: raw.kind as PresentationSection["kind"],
+    ...(typeof raw.module === "string" ? { module: raw.module } : {}),
+  };
 }
 
 export function resolveStringReference(

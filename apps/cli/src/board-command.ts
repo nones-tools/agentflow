@@ -1,4 +1,12 @@
-import { chmod, lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { option, parseIntegerOption, type ParsedArgs } from "./args";
@@ -110,10 +118,16 @@ const SUBCOMMANDS = new Set([
   "status",
   "close",
   "unblock",
+  "linked",
 ]);
 const LINKAGE_DIRECTORY = "agentflow";
 const LINKAGE_MAX_BYTES = 4 * 1024;
 const LINKAGE_TOKEN_MAX_LENGTH = 1024;
+/** Hard cap on linkage records inspected for one `linked` query. */
+const LINKAGE_SCAN_MAX = 10_000;
+/** Hard cap on `linked` results, including when `--limit` is omitted. */
+const LINKED_MAX_LIMIT = 1_000;
+const LINKAGE_FILE_SUFFIX = ".json";
 
 export async function runBoardCommand(
   options: BoardCommandOptions,
@@ -122,13 +136,13 @@ export async function runBoardCommand(
   const subcommand = args.positionals[0];
   if (!subcommand) {
     throw new UsageError(
-      "board needs a subcommand: ready, show, claim, status, close or unblock",
+      "board needs a subcommand: ready, show, claim, status, close, unblock or linked",
     );
   }
   if (!SUBCOMMANDS.has(subcommand)) {
     throw new UsageError(
       `unknown board subcommand "${subcommand}"`,
-      "use ready, show, claim, status, close or unblock",
+      "use ready, show, claim, status, close, unblock or linked",
     );
   }
 
@@ -226,6 +240,37 @@ export async function runBoardCommand(
         );
       }
       return board.unblock(taskId, dependency, { reason });
+    }
+    case "linked": {
+      const runId = requireLinkedToken(option(args, "run"), "--run", "run-id");
+      const agent = option(args, "agent");
+      const agentId =
+        agent === undefined
+          ? undefined
+          : requireLinkedToken(agent, "--agent", "agent-id");
+      const requestedLimit = parseIntegerOption(
+        option(args, "limit"),
+        "--limit",
+        { min: 1, max: LINKED_MAX_LIMIT },
+      );
+      const limit = requestedLimit ?? LINKED_MAX_LIMIT;
+      const linkages = await findLinkages(cwd, { runId, agentId });
+
+      // `show` runs for the actual Beads issue, so a previously claimed task is
+      // still returned after it is no longer ready (or has been closed).
+      const issues: Record<string, unknown>[] = [];
+      for (const linkage of linkages) {
+        if (issues.length >= limit) break;
+        let issue: BoardIssue;
+        try {
+          issue = await board.show(linkage.issueId);
+        } catch (error) {
+          if (isMissingIssue(error, linkage.issueId)) continue;
+          throw error;
+        }
+        issues.push(attachLinkage(issue, linkage));
+      }
+      return issues;
     }
     default:
       throw new UsageError(`unknown board subcommand "${subcommand}"`);
@@ -351,6 +396,170 @@ function requireClaimToken(value: string | undefined, label: string): string {
     throw new UsageError(`${label} is too long`);
   }
   return value;
+}
+
+function requireLinkedToken(
+  value: string | undefined,
+  flag: string,
+  label: string,
+): string {
+  if (value === undefined || value.trim().length === 0) {
+    throw new UsageError(`board linked requires ${flag} <${label}>`);
+  }
+  if (/\s/.test(value)) {
+    throw new UsageError(`${flag} must not contain whitespace`);
+  }
+  if (value.length > LINKAGE_TOKEN_MAX_LENGTH) {
+    throw new UsageError(`${flag} is too long`);
+  }
+  return value;
+}
+
+interface LinkageFilter {
+  runId: string;
+  agentId?: string;
+}
+
+/**
+ * Enumerate the local linkage store in deterministic issue-ID order.
+ *
+ * Every entry is checked before it is read: the directory and each file must be
+ * regular (never symlinks), file names must decode back to an exact Beads issue
+ * ID, and the decoded ID must match the record's own `issueId`. The scan is
+ * bounded, and callers decide how many resulting issues to return.
+ */
+async function findLinkages(
+  cwd: string,
+  filter: LinkageFilter,
+): Promise<BoardLinkage[]> {
+  const directory = join(resolve(cwd), ".beads", LINKAGE_DIRECTORY);
+  let entry;
+  try {
+    entry = await lstat(directory);
+  } catch (error) {
+    if (isNotFound(error)) return [];
+    throw new CliError(
+      `cannot inspect board linkage directory ${directory}: ${message(error)}`,
+      { code: "RUNTIME" },
+    );
+  }
+  if (entry.isSymbolicLink()) {
+    throw new CliError(
+      `refusing symlinked board linkage directory ${directory}`,
+      { code: "RUNTIME" },
+    );
+  }
+  if (!entry.isDirectory()) {
+    throw new CliError(`board linkage path ${directory} is not a directory`, {
+      code: "RUNTIME",
+    });
+  }
+
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    throw new CliError(
+      `cannot read board linkage directory ${directory}: ${message(error)}`,
+      { code: "RUNTIME" },
+    );
+  }
+  if (entries.length > LINKAGE_SCAN_MAX) {
+    throw new CliError(
+      `board linkage store ${directory} has more than ${LINKAGE_SCAN_MAX} entries`,
+      {
+        code: "RUNTIME",
+        hint: "remove stale linkage files before querying linked tasks",
+      },
+    );
+  }
+
+  const matches: BoardLinkage[] = [];
+  entries.sort((left, right) => left.name.localeCompare(right.name));
+  for (const candidate of entries) {
+    if (candidate.isSymbolicLink()) {
+      throw new CliError(
+        `refusing symlinked board linkage ${join(directory, candidate.name)}`,
+        { code: "RUNTIME" },
+      );
+    }
+    // Atomic writes use hidden temporary files; other hidden files (such as
+    // .DS_Store) are unrelated to linkage records.
+    if (candidate.name.startsWith(".")) continue;
+    if (!candidate.name.endsWith(LINKAGE_FILE_SUFFIX)) {
+      throw new CliError(
+        `invalid board linkage filename ${candidate.name} in ${directory}`,
+        { code: "RUNTIME" },
+      );
+    }
+    if (!candidate.isFile()) {
+      throw new CliError(
+        `board linkage ${join(directory, candidate.name)} is not a regular file`,
+        { code: "RUNTIME" },
+      );
+    }
+
+    const issueId = decodeLinkFileName(candidate.name, directory);
+    const linkage = await readLinkage(cwd, issueId);
+    if (linkage === null) continue;
+    if (linkage.runId !== filter.runId) continue;
+    if (filter.agentId !== undefined && linkage.agentId !== filter.agentId) {
+      continue;
+    }
+    matches.push(linkage);
+  }
+  return matches;
+}
+
+function decodeLinkFileName(name: string, directory: string): string {
+  const encoded = name.slice(0, -LINKAGE_FILE_SUFFIX.length);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    throw new CliError(
+      `invalid board linkage filename ${name} in ${directory}`,
+      { code: "RUNTIME" },
+    );
+  }
+  const issueId = requireLinkageToken(decoded, "linkage issue ID");
+  if (linkFileName(issueId) !== encoded) {
+    throw new CliError(
+      `board linkage filename ${name} does not encode issue ${issueId}`,
+      { code: "RUNTIME" },
+    );
+  }
+  return issueId;
+}
+
+/**
+ * Only a missing Beads issue is stale, not every failed read. The board package
+ * reports `bd show` failures as `BoardCommandError`; a systemic failure (locked
+ * database, broken workspace, bad JSON) keeps its own error and is rethrown.
+ */
+function isMissingIssue(error: unknown, issueId: string): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as Record<string, unknown>;
+  if (record.name !== "BoardCommandError") return false;
+  if (typeof record.exitCode === "number" && record.exitCode === 0) {
+    return false;
+  }
+  const stderr = typeof record.stderr === "string" ? record.stderr : "";
+  const detail = (
+    stderr.trim().length > 0
+      ? stderr
+      : message(error).replace(/^bd command failed[^\n]*(?:\n|$)/, "")
+  ).toLowerCase();
+  const mentionsIssue = detail.includes(issueId.toLowerCase());
+  return (
+    (mentionsIssue &&
+      /\bnot found\b|\bdoes not exist\b|\bmissing\b|\bunknown\b/.test(
+        detail,
+      )) ||
+    /\bno issue\b|\bno such issue\b|\bunknown issue\b|\bissue not found\b/.test(
+      detail,
+    )
+  );
 }
 
 function validateLinkage(input: {

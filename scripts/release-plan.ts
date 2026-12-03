@@ -60,18 +60,19 @@ const shaPattern = /^[0-9a-f]{40}$/u;
 const versionPattern =
   /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/u;
 
-/** One version must cover the root and all eight workspaces. */
+/** One version must cover the root and all workspaces present in that release. */
 export function lockstepVersion(
   manifests: readonly ManifestVersion[],
   source: string,
+  expectedPaths = lockstepManifests,
 ) {
-  if (manifests.length !== lockstepManifests.length)
+  if (manifests.length !== expectedPaths.length)
     throw new Error(
-      `Expected ${lockstepManifests.length} lockstep manifests at ${source}, found ${manifests.length}`,
+      `Expected ${expectedPaths.length} lockstep manifests at ${source}, found ${manifests.length}`,
     );
 
   const paths = new Set(manifests.map(({ path }) => path));
-  for (const expected of lockstepManifests) {
+  for (const expected of expectedPaths) {
     if (!paths.has(expected))
       throw new Error(`Missing lockstep manifest at ${source}: ${expected}`);
   }
@@ -231,10 +232,7 @@ async function main() {
         `Checked-out HEAD ${head} does not match the pushed commit ${after}`,
       );
 
-    const beforeVersion = lockstepVersion(
-      await versionsAt(before),
-      `push base ${before}`,
-    );
+    const beforeVersion = await versionAtPushBase(before);
     const afterVersion = lockstepVersion(
       await currentVersions(),
       `push head ${after}`,
@@ -282,13 +280,25 @@ async function main() {
   console.log(`github_release=${plan.githubRelease}`);
 }
 
-async function versionsAt(commit: string) {
-  return Promise.all(
-    lockstepManifests.map(async (path) => ({
+async function versionAtPushBase(commit: string) {
+  const tree = await git([
+    "ls-tree",
+    "-r",
+    "--name-only",
+    commit,
+    "--",
+    "apps/web-ui/package.json",
+  ]);
+  const expectedPaths = tree.trim()
+    ? lockstepManifests
+    : lockstepManifests.filter((path) => path !== "apps/web-ui/package.json");
+  const manifests = await Promise.all(
+    expectedPaths.map(async (path) => ({
       path,
       version: await versionAt(commit, path),
     })),
   );
+  return lockstepVersion(manifests, `push base ${commit}`, expectedPaths);
 }
 
 async function currentVersions() {

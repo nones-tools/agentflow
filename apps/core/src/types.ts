@@ -364,9 +364,42 @@ export interface TurnDecision {
   artifacts?: Record<string, unknown>;
 }
 
+/**
+ * One configuration-driven section in a strategy's presentation. This is
+ * data only: it never affects compilation, scheduling, persistence or the
+ * daemon protocol.
+ */
+export interface PresentationSection {
+  id: string;
+  title: string;
+  kind:
+    | "overview"
+    | "timeline"
+    | "agents"
+    | "goals"
+    | "tasks"
+    | "activity"
+    | "diagnostics"
+    | "artifacts"
+    | "module";
+  module?: string;
+}
+
+/**
+ * Optional presentation metadata a strategy may declare. UI consumers resolve
+ * it with configuration; Core only stores and exposes the data.
+ */
+export interface PresentationConfiguration {
+  title?: string;
+  layout?: "workflow" | "agents" | "goals";
+  sections?: readonly PresentationSection[];
+}
+
 export interface Strategy {
   id: string;
   singleAdapter?: boolean;
+  /** Optional UI metadata; has no effect on compilation or execution. */
+  presentationConfiguration?: PresentationConfiguration;
   compile(input: unknown): RunPlan;
   decide?(context: TurnContext): Promise<TurnDecision> | TurnDecision;
 }

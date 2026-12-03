@@ -104,6 +104,9 @@ describe("goalStrategy.compile", () => {
   test("declares the goal strategy and single adapter", () => {
     expect(goalStrategy.id).toBe("goal");
     expect(goalStrategy.singleAdapter).toBe(true);
+    expect(goalStrategy.presentationConfiguration).toEqual({
+      layout: "goals",
+    });
   });
 
   test("compiles one agent with the goal and completion protocol appended", () => {

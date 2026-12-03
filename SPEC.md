@@ -2,6 +2,7 @@
 
 The next workflow operations contracts are in
 [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md).
+The optional browser inspector has its own [Web UI specification](docs/web-ui.md).
 
 Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, OpenCode and Codex adapters, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
 
@@ -9,6 +10,7 @@ Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/J
 
 - `apps/core`: contracts, storage, scheduler, quotas, local socket server/client and generic strategy registration.
 - `apps/cli`: `agentflow` binary, trusted TS/JS script loader, config, adapter and strategy composition.
+- `apps/web-ui`: opt-in `agentflow-ui` binary, local read-only browser console and UI integration modules.
 - `strategy/{agent,workflow,goal}`: strategy implementations and reusable Agent builder.
 - `providers/opencode`: OpenCode v2 local service and profile adapter.
 - `providers/codex`: local Codex CLI and app-server adapter.
@@ -19,7 +21,7 @@ Packages are Bun workspaces written in TypeScript. `@nones/agentflow-core` is a 
 
 ## Release and versioning
 
-The eight npm packages share a release version and exact internal dependency versions. The release workflow validates and packs all eight from one commit, submits the set to npm in dependency order, and records the archives in a single GitHub release.
+The npm packages share a release version and exact internal dependency versions. The release workflow validates and packs the workspace set from one commit, submits it to npm in dependency order, and records the archives in a single GitHub release.
 
 Development and local verification use Bun after `bun install --frozen-lockfile`. Consumers install their chosen packages from npm. See [the release guide](docs/release.md) for automation and dry-runs. npm Trusted Publisher bindings are owner-side package settings. A new package may require an authorized manual bootstrap publication of a verified tarball before binding.
 
@@ -37,6 +39,8 @@ Quota state is shared across runs by group and distinguishes active turns from s
 
 Beads board scopes all invocations to the selected local repository, uses the `bd` executable with fixed argv and JSON, claims atomically, persists Beads→run/agent association, updates/ closes on explicit request with verified evidence, and requires a reason to remove a named dependency. Avoid remote synchronization, shell interpolation, implicit initialization, or taking ownership of external blockers. Selected tasks and artifacts stay local.
 
+`agentflow connect` carries messages among standalone chats in the same project and channel. It stores them in a separate local SQLite database below the AgentFlow state directory. Each chat uses its own address. A message reaches one address or every other participant in the channel. Reads advance through explicit sequence cursors. The CLI treats the payload as message data. The chat transport works without a provider or workflow daemon.
+
 Opt-in server modules are trusted programmatic definitions passed to `serve` or `startServer`. Core validates unique module IDs and operation names, attaches short instructions and native permissions before the first prompt, and handles one `agentflowTool` JSON action at a time. Registered handlers receive run, agent, turn, and workspace context from core and return bounded JSON to the same session. Omitting modules adds no instructions or tool calls. The optional `moduleCallLimit` caps calls per agent. A restart pauses uncertain module actions for review.
 
 Declared outputs support JSON/text and files. Reject missing/invalid required artifacts, including configured schema mismatches, and prevent output file traversal and symlink escape. Status and diagnostics stay separate from selected artifact stdout. Output does not go green solely from provider process success.
@@ -48,7 +52,7 @@ agent guide. The command accepts TS, JS and JSON formats and provides a dry run.
 Initialization preserves an existing config and appends a marked link to an
 existing `AGENTS.md` only once. See [the agent guide](docs/agents.md).
 
-Commands: `serve`, `run <.ts|.js>`, `runs`, `status`, `watch`, `attach`, `append`, `send`, `seal`, `cancel`, `resume`, `providers`, `doctor`, `limits`, `board`, `output`. Provide help, examples and documented exit codes. Package and install the CLI, core and adapter after the initial npm publication. Install user skills per agent, and update every affected skill in the same change as a public API change.
+Commands: `serve`, `run <.ts|.js>`, `runs`, `status`, `watch`, `attach`, `connect`, `append`, `send`, `seal`, `cancel`, `resume`, `providers`, `doctor`, `limits`, `board`, `output`. Provide help, examples and documented exit codes. Package and install the CLI, core and adapter after the initial npm publication. Install user skills per agent, and update every affected skill in the same change as a public API change.
 
 Offline tests cover multiple runs, wave barriers, append and seal races, event cursors, same-session goal/send, wrong adapter override, provider loss/admission ambiguity, artifact JSON and path scope, Beads claim/status/unblock, simulated 429 + recovery and IPC restart. Verify TS and JS from a separate consumer with packed install. Run one bounded live synthetic OpenCode flow with two agents and a continuation or appended wave. Report live route separately from offline 429 simulation and from unavailable gateway signals.
 

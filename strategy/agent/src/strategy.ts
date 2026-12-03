@@ -18,6 +18,9 @@ const WAVE_ID = "wave-1";
 export const agentStrategy: Strategy = {
   id: "agent",
   singleAdapter: true,
+  presentationConfiguration: {
+    layout: "agents",
+  },
   compile(input: unknown): RunPlan {
     const path = "agent strategy input";
     const record = expectRecord(input, path);

@@ -47,6 +47,10 @@ const COMMAND_GROUPS: readonly {
     names: ["shutdown", "restart"],
   },
   {
+    title: "Local chat",
+    names: ["connect"],
+  },
+  {
     title: "Project and distribution",
     names: ["config", "init", "state", "workflow", "skill", "update"],
   },

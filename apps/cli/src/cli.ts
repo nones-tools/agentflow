@@ -9,6 +9,7 @@ import {
   type ParsedArgs,
 } from "./args";
 import { runBoardCommand, type BoardCommandOptions } from "./board-command";
+import { resolveChatProjectDir, runChatCommand } from "./chat";
 import { closeClient, connectClient } from "./client";
 import {
   startServer,
@@ -1054,6 +1055,40 @@ async function executeCommand(
         context.compact,
       );
       return 0;
+    }
+
+    case "connect": {
+      // Local chat is independent of the daemon and providers. It only needs
+      // the selected project's config and state directory.
+      const projectFlag = option(parsed, "project");
+      const projectCwd =
+        projectFlag === undefined
+          ? cwd
+          : resolveChatProjectDir(projectFlag, cwd, env);
+      const { config } =
+        projectFlag === undefined
+          ? await getConfig()
+          : await (deps.loadConfig ?? loadConfig)({
+              cwd: projectCwd,
+              env,
+              explicitPath: option(parsed, "config"),
+            });
+      const stateDir = resolveStateDir(config, {
+        cwd: projectCwd,
+        env,
+        flag: option(parsed, "state-dir"),
+      });
+      return await runChatCommand({
+        args: parsed,
+        cwd: projectCwd,
+        stateDir,
+        stdout: context.stdout,
+        stderr: context.stderr,
+        compact: context.compact,
+        quiet: context.quiet,
+        ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+        ...(deps.now !== undefined ? { now: deps.now } : {}),
+      });
     }
 
     case "output": {

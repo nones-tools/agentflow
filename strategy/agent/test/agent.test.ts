@@ -135,6 +135,9 @@ describe("agentStrategy", () => {
   test("declares the agent strategy and single adapter", () => {
     expect(agentStrategy.id).toBe("agent");
     expect(agentStrategy.singleAdapter).toBe(true);
+    expect(agentStrategy.presentationConfiguration).toEqual({
+      layout: "agents",
+    });
   });
 
   test("compiles to one wave with the agent", () => {

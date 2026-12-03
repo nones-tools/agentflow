@@ -16,6 +16,7 @@ export const workspaceDirectories = new Map([
   ["@nones/agentflow-strategy-workflow", "strategy/workflow"],
   ["@nones/agentflow-strategy-goal", "strategy/goal"],
   [cliPackage, "apps/cli"],
+  ["@nones/agentflow-ui", "apps/web-ui"],
 ]);
 const workspaces = workspaceDirectories;
 

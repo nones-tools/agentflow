@@ -634,7 +634,7 @@ export const COMMANDS: readonly CommandDefinition[] = [
     name: "board",
     summary: "Operate the selected local Beads board through createBoard.",
     usage:
-      "agentflow board <ready|show|claim|status|close|unblock> [arguments] [--cwd <repo>]",
+      "agentflow board <ready|show|claim|status|close|unblock|linked> [arguments] [--cwd <repo>]",
     options_: [
       { name: "cwd", value: true },
       { name: "limit", value: true },
@@ -647,12 +647,12 @@ export const COMMANDS: readonly CommandDefinition[] = [
     ],
     options: [
       option("--cwd <repo>        repository containing .beads (default cwd)"),
-      option("--limit <n>         maximum ready tasks"),
+      option("--limit <n>         maximum tasks returned"),
       option(
-        "--run <run-id>      associated AgentFlow run (required for claim)",
+        "--run <run-id>      associated AgentFlow run (required for claim/linked)",
       ),
       option(
-        "--agent <agent-id>  optional associated AgentFlow agent for claim",
+        "--agent <agent-id>  optional associated AgentFlow agent for claim/linked",
       ),
       option(
         "--state <state>     open|in_progress|blocked|deferred status update",
@@ -665,12 +665,64 @@ export const COMMANDS: readonly CommandDefinition[] = [
     examples: [
       "agentflow board ready --cwd ~/projects/utils/agentflow",
       "agentflow board claim af-123 --run run-123 --agent planner",
+      "agentflow board linked --run run-123 --agent planner --limit 50 --json",
       "agentflow board close af-123 --reason 'verified by test' --evidence 'bun test passed'",
     ],
     notes: [
       "Board commands never initialize Beads and never use remote synchronization.",
       "Claim requires --run and optionally records --agent in the repository's local linkage.",
+      "Linked reads the repository linkage and returns each actual issue, including tasks that are no longer ready.",
       "Removing a named dependency always requires --reason.",
+    ],
+  },
+  {
+    name: "connect",
+    summary:
+      "Exchange project-scoped messages with another local Claude/Codex session.",
+    usage:
+      "agentflow connect [channel] --as <id> [--project <dir>] [--to <peer> --message <text> | --receive [--after <seq>] [--wait <ms>] | --stdio]",
+    options_: [
+      { name: "as", value: true },
+      { name: "project", value: true },
+      { name: "to", value: true },
+      { name: "message", short: "m", value: true },
+      { name: "receive" },
+      { name: "after", value: true },
+      { name: "wait", value: true },
+      { name: "stdio" },
+    ],
+    options: [
+      option("--as <id>           explicit sender/reader identity (required)"),
+      option(
+        "--project <dir>     project root to join (default: current directory)",
+      ),
+      option("--to <peer>         target one peer; omit to broadcast"),
+      option("--message <text>    send one message and exit"),
+      option("--receive           read one bounded batch and exit"),
+      option("--after <seq>       exclusive cursor for receive or a session"),
+      option(
+        "--wait <ms>         wait up to this long for a receive (0-600000, default 0)",
+      ),
+      option(
+        "--stdio             newline JSON records on stdin/stdout instead of text",
+      ),
+      option("--compact           one-line JSON"),
+    ],
+    examples: [
+      "agentflow connect --as codex --to claude --message 'Tests are green.'",
+      "agentflow connect review --as claude --project ../main --receive --after 12",
+      "agentflow connect --as claude --receive --after 12 --wait 30000",
+      "agentflow connect --as codex --stdio",
+      "agentflow connect --as codex",
+    ],
+    notes: [
+      "Channels are scoped to the canonical project (current directory by default) and stored in an owner-only SQLite database under the AgentFlow state directory.",
+      "--project resolves relative to the invoking directory (and expands ~), then loads that project's normal trusted config and state. Use one absolute project path from several worktrees to join the same channel.",
+      "Omitting --to broadcasts. A reader receives targeted messages plus broadcasts, never its own messages.",
+      "Message bodies are data: they are never executed, and human output escapes terminal control characters.",
+      "A receive timeout is an empty batch with an explicit cursor, not an error. Save the returned cursor and pass it to --after to resume after a restart.",
+      "Interactive text: type text to broadcast, @peer text to target, @all text to broadcast, @@text for a literal leading @.",
+      'Stdio stdin accepts {"type":"send","to":"peer","message":"..."} and {"type":"stop"}; stdout emits message and receipt records.',
     ],
   },
   {

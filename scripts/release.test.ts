@@ -31,11 +31,12 @@ test("prepares, checksums and verifies one lockstep release for every workspace"
     });
     expect(record.sha256).toMatch(/^[0-9a-f]{64}$/u);
     expect(record.packages).toHaveLength(packageNames.length);
-    expect(record.packages.map(({ name }: { name: string }) => name)).toEqual(
-      await releaseOrder(),
+    const names = record.packages.map(({ name }: { name: string }) => name);
+    expect(names).toEqual(await releaseOrder());
+    expect(names[0]).toBe("@nones/agentflow-core");
+    expect(names.indexOf("@nones/agentflow")).toBeLessThan(
+      names.indexOf("@nones/agentflow-ui"),
     );
-    expect(record.packages[0].name).toBe("@nones/agentflow-core");
-    expect(record.packages.at(-1)?.name).toBe("@nones/agentflow");
     expect(new Set(assets).size).toBe(packageNames.length);
     expect(
       record.packages.every(

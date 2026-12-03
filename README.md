@@ -19,6 +19,7 @@ npm packages. They share one release version. See
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `apps/core` (`@nones/agentflow-core`)                      | contracts, persistence, scheduler, quotas, local socket server/client, strategy registry |
 | `apps/cli` (`@nones/agentflow`)                            | trusted TS/JS script loader, config, provider/strategy composition, CLI                  |
+| `apps/web-ui` (`@nones/agentflow-ui`)                      | opt-in local web console, presentation layouts and harness integrations                  |
 | `strategy/agent` (`@nones/agentflow-strategy-agent`)       | single-agent strategy and `agent()` helper                                               |
 | `strategy/workflow` (`@nones/agentflow-strategy-workflow`) | wave-based workflow strategy                                                             |
 | `strategy/goal` (`@nones/agentflow-strategy-goal`)         | same-session goal strategy                                                               |
@@ -34,13 +35,14 @@ argument parsing.
 
 - [Agent and project guide](docs/agents.md)
 - [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
+- [Web UI](docs/web-ui.md) — optional browser console, presentation configuration and harness modules.
 - [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates.
 - [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.
 - [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
 - [docs/release.md](docs/release.md) — batch verification, dry-runs and the release workflow.
 - [test/README.md](test/README.md) — the offline, deterministic test harness.
 - [skills/README.md](skills/README.md) — installable agent instructions for workflows, Beads and custom modules.
-- Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [OpenCode provider](providers/opencode/README.md), [Codex provider](providers/codex/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
+- Package READMEs: [core](apps/core/README.md), [CLI](apps/cli/README.md), [Web UI](apps/web-ui/README.md), [OpenCode provider](providers/opencode/README.md), [Codex provider](providers/codex/README.md), [agent strategy](strategy/agent/README.md), [workflow strategy](strategy/workflow/README.md), [goal strategy](strategy/goal/README.md), [Beads module](modules/beads/README.md).
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup, contribution paths and test-data rules.
 
 Bun development from the repository root:
@@ -244,6 +246,7 @@ loaded and before any connection is attempted.
 | `status <run-id>`               | show one run snapshot                                                    |
 | `watch <run-id>`                | stream events as newline-delimited JSON                                  |
 | `attach <run-id> [agent-id]`    | watch an agent's event stream, optionally send lines interactively       |
+| `connect [channel] --as <id>`   | exchange live messages with other local chats in the same project        |
 | `append <run-id>`               | atomically append waves from JSON or a file                              |
 | `send <run-id> <agent-id>`      | deliver a message to an existing native session                          |
 | `seal <run-id>`                 | stop accepting new work and wait for admitted work                       |
@@ -423,6 +426,7 @@ Beads implicitly.
 ```sh
 agentflow board ready [--cwd <repo>] [--limit <n>]
 agentflow board show <task-id> [--cwd <repo>]
+agentflow board linked --run <run-id> [--agent <id>] [--cwd <repo>] [--limit <n>]
 agentflow board claim <task-id> --run <run-id> [--agent <agent-id>]
 agentflow board status <task-id> --state <open|in_progress|blocked|deferred>
 agentflow board close <task-id> --reason <text> [--evidence <text>]
@@ -538,7 +542,7 @@ Scripts are trusted `.ts` or `.js` files; Bun loads either directly.
 
 ## Release
 
-All eight npm packages share a version. A single CI run verifies, packs and
+The npm packages share a version. A single CI run verifies, packs and
 submits the set in dependency order. See [the release guide](docs/release.md)
 for local dry-runs and npm Trusted Publishing.
 

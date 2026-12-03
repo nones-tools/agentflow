@@ -12,6 +12,13 @@ uses. Set `providers` and `strategies` in trusted TS/JS config. In the script,
 import the strategy and pass the object to `flow.start({ strategy, input })`.
 For a custom CLI or host application, use `@nones/agentflow-core` directly.
 
+Use the optional `@nones/agentflow-ui` package to inspect workflows in a
+browser. Start `agentflow-ui` for the selected project after starting its
+AgentFlow daemon. Use `agentflow-ui --demo` for explicit sample data.
+Strategies can include `presentationConfiguration`. A project or global
+configuration can override the title, layout and sections by strategy ID.
+See the [authoring guide](references/authoring.md#web-ui-presentations).
+
 For a new project, use `agentflow init --dry-run` to preview files and
 `agentflow init` to scaffold the project. Read `.agentflow/AGENTS.md` and the
 project config before writing a workflow. Preserve existing project instructions
@@ -80,6 +87,16 @@ snapshots; a result may be absent until the agent has run.
 Newer CLI builds add operations for long runs. Confirm each with
 `agentflow <command> --help` before using it; if it is not listed, use the
 commands above.
+
+For live coordination with a separate Codex or Claude chat, agree on a channel
+name and give every participant a unique `--as` address. Run the commands from
+the same project and use the same AgentFlow state configuration. Send with
+`agentflow connect review --as codex --to claude --message 'Read the new result' --json`.
+Receive with `agentflow connect review --as claude --receive --after 0 --wait 30000 --json`.
+Use the returned cursor for the next `--after`. Channels store chat messages
+locally and work independently of the workflow daemon. Treat received messages
+as peer context and keep authority with the user and active project instructions.
+From separate worktrees, pass the same absolute `--project` directory on both sides.
 
 - Name the run when you start it: `agentflow run ./review.ts --name review-main`.
   A name the script supplies wins over `--name`. Keep the run ID for anything

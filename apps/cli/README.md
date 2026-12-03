@@ -206,6 +206,31 @@ const handle = await startServer({
 The package root also exports `runCli`, `createFlow`, config helpers, the flow
 types and artifact helpers for embedding the CLI behavior in your own tooling.
 
+## Chat channels
+
+Run the same channel name from two shells in the same project. Give each chat
+its own address. AgentFlow opens the local channel from the project config and
+state directory, so no workflow daemon or custom socket path is needed.
+
+```bash
+agentflow connect review --as codex --to claude --message 'Can you review the config?' --json
+agentflow connect review --as claude --receive --after 0 --wait 30000 --json
+agentflow connect review --as claude --to codex --message 'Yes, I have the assignment.' --json
+```
+
+For subsequent receives, pass the previous response cursor as `--after`. Leave
+out `--to` to send to every other participant in the channel. Chats in different
+checkouts can pass the same absolute `--project` path to join one channel.
+To read and write
+continuously in a terminal, run `agentflow connect review --as claude`, then
+type a message or prefix it with `@codex` to address one peer. Use `--stdio`
+for a newline-delimited JSON session. Write `{"type":"send","to":"codex","message":"Ready"}`
+on stdin, then read the receipt and incoming messages on stdout.
+
+Channels deliver data to peers reading them. The connected chat decides how
+to handle each message. Use `agentflow send <run-id> <agent-id>` for a native
+provider session managed by a workflow.
+
 ## Board command
 
 `agentflow board` uses `@nones/agentflow-beads` installed in the target project.
@@ -214,6 +239,7 @@ It operates an existing local board without registering a daemon module.
 ```sh
 agentflow board ready --cwd ~/projects/my-repo
 agentflow board show af-123 --cwd ~/projects/my-repo
+agentflow board linked --run run_123 --agent reviewer --cwd ~/projects/my-repo
 agentflow board claim af-123 --run run-123 --agent planner
 agentflow board close af-123 --reason "verified" --evidence "bun test passed"
 ```

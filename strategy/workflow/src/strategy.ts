@@ -9,6 +9,9 @@ import { fail, isRecord, normalizeRunPlan } from "./internal";
 export const workflowStrategy: Strategy = {
   id: "workflow",
   singleAdapter: true,
+  presentationConfiguration: {
+    layout: "workflow",
+  },
   compile(input: unknown): RunPlan {
     const plan = normalizeRunPlan(input);
     const payload = plan.metadata?.envelope?.payload;

@@ -12,6 +12,9 @@ describe("workflowStrategy", () => {
   test("declares the workflow strategy and single adapter requirement", () => {
     expect(workflowStrategy.id).toBe("workflow");
     expect(workflowStrategy.singleAdapter).toBe(true);
+    expect(workflowStrategy.presentationConfiguration).toEqual({
+      layout: "workflow",
+    });
   });
 
   test("compiles a valid workflow plan", () => {

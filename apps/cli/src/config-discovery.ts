@@ -596,6 +596,10 @@ export function mergeConfigLayers(
           merged[key] = mergeSubagentPresets(merged[key], entry);
           continue;
         }
+        if (key === "presentationConfiguration") {
+          merged[key] = mergePresentationConfiguration(merged[key], entry);
+          continue;
+        }
         merged[key] = entry;
       }
     }
@@ -719,6 +723,32 @@ function mergeSubagentPresets(base: unknown, incoming: unknown): unknown {
     result[name] = Object.hasOwn(result, name)
       ? mergeAgentDefaults(result[name], value)
       : value;
+  }
+  return result;
+}
+
+/**
+ * Merge presentation metadata by strategy ID. Each strategy entry merges
+ * shallowly, so a later layer replaces only the fields it sets; `sections` is
+ * one field and therefore replaces the earlier array, including an empty one.
+ */
+function mergePresentationConfiguration(
+  base: unknown,
+  incoming: unknown,
+): unknown {
+  if (!isPlainObject(base) || !isPlainObject(incoming)) return incoming;
+  const result: Record<string, unknown> = { ...base };
+  for (const [strategyId, value] of Object.entries(incoming)) {
+    if (strategyId === "__proto__") {
+      throw new ConfigError(
+        "Invalid presentationConfiguration strategy ID: __proto__",
+      );
+    }
+    const current = result[strategyId];
+    result[strategyId] =
+      isPlainObject(current) && isPlainObject(value)
+        ? { ...current, ...value }
+        : value;
   }
   return result;
 }

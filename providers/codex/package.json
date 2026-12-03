@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-codex",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Local Codex CLI / app-server provider adapter for AgentFlow",
   "type": "module",
   "sideEffects": false,

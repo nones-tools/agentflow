@@ -26,6 +26,7 @@ await startServer({
 ```sh
 agentflow board ready --cwd /path/to/repository
 agentflow board show example-123 --cwd /path/to/repository
+agentflow board linked --run <run-id> --agent <agent-id> --cwd /path/to/repository
 agentflow board claim example-123 --run RUN_ID --agent AGENT_ID --cwd /path/to/repository
 ```
 

@@ -159,6 +159,9 @@ async function reachDecision(
 export const goalStrategy: Strategy = {
   id: "goal",
   singleAdapter: true,
+  presentationConfiguration: {
+    layout: "goals",
+  },
   compile(input: unknown): RunPlan {
     return {
       waves: [{ id: WAVE_ID, agents: [buildGoalAgent(input)] }],

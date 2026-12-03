@@ -74,6 +74,8 @@ export type {
   PlanStepRef,
   PlanStepResult,
   PlanStepStatus,
+  PresentationConfiguration,
+  PresentationSection,
   Profile,
   ProviderAdapter,
   ProviderEvent,

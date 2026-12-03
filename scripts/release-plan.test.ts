@@ -65,7 +65,7 @@ test("requires one version across the root and every workspace", () => {
 
   const missing = manifests("0.7.0").slice(1);
   expect(() => lockstepVersion(missing, "head")).toThrow(
-    "Expected 9 lockstep manifests",
+    `Expected ${lockstepManifests.length} lockstep manifests`,
   );
 
   const invalid = manifests("0.7.0");
@@ -150,7 +150,7 @@ test("a push release reads the previous and checked-out commits", async () => {
   const directory = await mkdtemp("/tmp/agentflow-release-plan-");
   try {
     await run(directory, ["git", "init", "--quiet"], true);
-    await writeManifests(directory, "0.6.0");
+    await writeManifests(directory, "0.6.0", "apps/web-ui/package.json");
     const before = await commitAll(directory, "0.6.0");
     await writeManifests(directory, "0.7.0");
     const bumped = await commitAll(directory, "0.7.0");
@@ -186,8 +186,13 @@ test("a push release reads the previous and checked-out commits", async () => {
   }
 }, 30_000);
 
-async function writeManifests(directory: string, version: string) {
+async function writeManifests(
+  directory: string,
+  version: string,
+  omit?: string,
+) {
   for (const path of lockstepManifests) {
+    if (path === omit) continue;
     const file = join(directory, path);
     await mkdir(dirname(file), { recursive: true });
     await Bun.write(

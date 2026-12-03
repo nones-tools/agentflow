@@ -10,7 +10,11 @@ import {
 
 interface RegistryPackage {
   bytes: Uint8Array;
-  manifest: { name: string; version: string };
+  manifest: {
+    name: string;
+    version: string;
+    dependencies?: Record<string, string>;
+  };
 }
 
 export async function scratch<T>(
@@ -42,7 +46,7 @@ export async function installSmoke(
       );
       if (!artifact) return new Response("Unknown package", { status: 404 });
       if (path.startsWith("/tar/"))
-        return new Response(artifact.bytes, {
+        return new Response(new Uint8Array(artifact.bytes), {
           headers: { "content-type": "application/octet-stream" },
         });
 
@@ -127,6 +131,52 @@ export async function installSmoke(
         );
       }
 
+      if (names.includes("@nones/agentflow-ui")) {
+        const version = selected(artifacts, "@nones/agentflow-ui").manifest
+          .version;
+        const binary = await bun(
+          ["--no-env-file", "run", "agentflow-ui", "--version"],
+          directory,
+          env,
+          AbortSignal.timeout(30_000),
+        );
+        if (binary.trim() !== `agentflow-ui ${version}`) {
+          throw new Error("Packed Web UI binary did not report its version");
+        }
+        await Bun.write(
+          `${directory}/web-ui.ts`,
+          `import { serveWebUi } from "@nones/agentflow-ui";
+const server = await serveWebUi({ port: 0, demo: true });
+try {
+  const page = await fetch(new URL("/", server.url));
+  if (!page.ok || !page.headers.get("content-type")?.includes("text/html")) {
+    throw new Error("Packed Web UI did not serve its browser entry");
+  }
+  const html = await page.text();
+  const asset = html.match(/<script[^>]+src=["']([^"']+)["']/i)?.[1];
+  if (!asset) throw new Error("Packed Web UI is missing its compiled entry script");
+  const script = await fetch(new URL(asset, server.url));
+  if (!script.ok || !script.headers.get("content-type")?.includes("javascript")) {
+    throw new Error("Packed Web UI did not serve its JavaScript bundle");
+  }
+  const bootstrap = await fetch(new URL("/api/bootstrap", server.url));
+  const result = await bootstrap.json();
+  if (!bootstrap.ok || !result.ok || result.data.demo !== true) {
+    throw new Error("Packed Web UI did not return demo bootstrap data");
+  }
+} finally {
+  await server.close();
+}
+`,
+        );
+        await bun(
+          ["--no-env-file", "web-ui.ts"],
+          directory,
+          env,
+          AbortSignal.timeout(30_000),
+        );
+      }
+
       if (names.length === 1 && names[0] === "@nones/agentflow-core") {
         await Bun.write(
           `${directory}/embedded.ts`,
@@ -177,45 +227,45 @@ async function registryPackages(
   const packages = new Map<string, RegistryPackage>(artifacts);
   // Serve installed npm packages through the same loopback registry as the
   // workspace tarballs. The packed consumer does not use a public registry.
+  async function addExternal(name: string, range: string, from: string) {
+    if (artifacts.has(name)) return;
+    const existing = packages.get(name);
+    if (existing) {
+      if (!Bun.semver.satisfies(existing.manifest.version, range))
+        throw new Error(`Conflicting fixture versions for ${name}`);
+      return;
+    }
+
+    const manifestFile = Bun.resolveSync(`${name}/package.json`, from);
+    const manifest = (await Bun.file(
+      manifestFile,
+    ).json()) as RegistryPackage["manifest"];
+    if (
+      manifest.name !== name ||
+      !Bun.semver.satisfies(manifest.version, range)
+    )
+      throw new Error(`Expected ${name}@${range} installed to pack-check`);
+
+    const packageDir = dirname(manifestFile);
+    await bun(
+      ["pm", "pack", "--ignore-scripts", "--quiet", "--destination", directory],
+      packageDir,
+    );
+    const filename = `${name.replace(/^@/, "").replace("/", "-")}-${manifest.version}.tgz`;
+    const bytes = await Bun.file(`${directory}/${filename}`).bytes();
+    packages.set(name, { bytes, manifest });
+    for (const [dependency, version] of Object.entries(
+      manifest.dependencies ?? {},
+    ))
+      await addExternal(dependency, version, packageDir);
+  }
+
   for (const artifact of artifacts.values()) {
+    const workspace = await readWorkspace(artifact.manifest.name);
     for (const [name, version] of Object.entries(
       artifact.manifest.dependencies ?? {},
-    )) {
-      if (artifacts.has(name)) continue;
-      const installed = packages.get(name);
-      if (installed?.manifest.version === version) continue;
-      if (installed)
-        throw new Error(`Conflicting fixture versions for ${name}`);
-
-      const workspace = await readWorkspace(artifact.manifest.name);
-      const manifestFile = Bun.resolveSync(
-        `${name}/package.json`,
-        workspace.directory,
-      );
-      const manifest = (await Bun.file(
-        manifestFile,
-      ).json()) as RegistryPackage["manifest"];
-      if (manifest.name !== name || manifest.version !== version) {
-        throw new Error(
-          `${artifact.manifest.name} must have ${name}@${version} installed to pack-check`,
-        );
-      }
-
-      await bun(
-        [
-          "pm",
-          "pack",
-          "--ignore-scripts",
-          "--quiet",
-          "--destination",
-          directory,
-        ],
-        dirname(manifestFile),
-      );
-      const filename = `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
-      const bytes = await Bun.file(`${directory}/${filename}`).bytes();
-      packages.set(name, { bytes, manifest });
-    }
+    ))
+      await addExternal(name, version, workspace.directory);
   }
   return packages;
 }
@@ -283,6 +333,28 @@ async function smokeGlobalCli(
   const output = await launch(["--version"]);
   if (output.trim() !== `agentflow ${version}`)
     throw new Error("Unexpected globally installed CLI version");
+  const channel = [
+    "connect",
+    "pack-smoke",
+    "--state-dir",
+    `${directory}/state`,
+  ];
+  await launch([
+    ...channel,
+    "--as",
+    "codex",
+    "--to",
+    "claude",
+    "--message",
+    "ready",
+  ]);
+  const batch = JSON.parse(
+    await launch([...channel, "--as", "claude", "--receive", "--json"]),
+  );
+  if (batch.count !== 1 || batch.messages[0]?.message !== "ready")
+    throw new Error(
+      "Globally installed CLI could not deliver a channel message",
+    );
   await launch(["init", "scaffold", "--format", "json"]);
   for (const file of ["agentflow.json", "AGENTS.md", ".agentflow/AGENTS.md"]) {
     if (!(await Bun.file(`${directory}/scaffold/${file}`).exists())) {

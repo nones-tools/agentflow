@@ -172,3 +172,20 @@ only files the provider should see. Give orchestrators bounded task lists
 and pass worker results as data to the final reviewer. The repository's
 `examples/nested-pipeline.ts` shows separate Codex planning and review
 goals around an OpenCode worker wave with per-agent goals.
+
+## Web UI presentations
+
+Install `@nones/agentflow-ui` separately. Use the same trusted project config
+and daemon for the CLI and the web console. In `presentationConfiguration`,
+use strategy IDs as keys. Change the title, layout or sections to fit a
+workflow. Presentation metadata only affects the display.
+
+Import trusted Web UI modules in executable configuration and register them
+under `ui.modules`. Use task and agent panels to inspect the Beads board,
+visible messages and safe tool activity.
+
+Use the optional `@nones/agentflow-ui/orca` module to open the console in an Orca
+workspace tab. For DeepSeek Harness, mount `@nones/agentflow-ui/deepseek-harness/plugin`
+in an explicit local Cordis patch with the console's loopback URL. Its
+`agentflow_ui` tool reads runs, history and linked tasks. Use AgentFlow's CLI
+for operations that change runs.

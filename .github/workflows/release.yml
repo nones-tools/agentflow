@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       npm:
-        description: npm action for all eight workspaces (automatic releases publish)
+        description: npm action for all workspaces (automatic releases publish)
         required: true
         default: none
         type: choice
@@ -15,7 +15,7 @@ on:
           - stage
           - publish
       github_release:
-        description: Create or update the single GitHub suite release with all eight archives
+        description: Create or update the single GitHub suite release with all archives
         required: true
         default: false
         type: boolean
@@ -116,7 +116,7 @@ jobs:
           overwrite: true
 
   npm:
-    name: publish or stage all eight workspaces on npm (OIDC)
+    name: publish or stage all workspaces on npm (OIDC)
     needs: [plan, prepare]
     if: >-
       needs.plan.outputs.release == 'true' &&
@@ -162,7 +162,7 @@ jobs:
           bun scripts/release.ts npm-release --mode "$NPM_ACTION" --commit "$GITHUB_SHA" --out "$out" --sha256 "$RELEASE_SHA256" | tee -a "$GITHUB_STEP_SUMMARY"
 
   github-release:
-    name: attach all eight archives to the suite release
+    name: attach all archives to the suite release
     needs: [plan, prepare, npm]
     if: >-
       always() &&

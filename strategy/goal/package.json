@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-strategy-goal",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Same-session goal AgentFlow strategy",
   "type": "module",
   "main": "./src/index.ts",

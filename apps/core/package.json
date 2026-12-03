@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-core",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "AgentFlow contracts, durable store, scheduler, quotas and local JSON RPC",
   "type": "module",
   "main": "./src/index.ts",

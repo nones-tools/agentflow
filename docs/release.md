@@ -1,12 +1,12 @@
 # AgentFlow releases
 
-The eight public npm workspaces are one lockstep release: they share a version, use exact internal pins (`workspace:*`), and are verified, packed and released together. Pushing a version bump to `main` on the canonical `nones-tools/agentflow` repository automatically publishes the whole set and creates the GitHub release. A manual `release.yml` dispatch remains available for dry runs and recovery. One preparation covers all eight archives, one npm action publishes them, and one GitHub release carries all eight tarballs. See the [package map](../README.md) for the workspace names.
+The public npm workspaces are one lockstep release: they share a version, use exact internal pins (`workspace:*`), and are verified, packed and released together. Pushing a version bump to `main` on the canonical `nones-tools/agentflow` repository automatically publishes the whole set and creates the GitHub release. A manual `release.yml` dispatch remains available for dry runs and recovery. One preparation covers all archives, one npm action publishes them, and one GitHub release carries all tarballs. See the [package map](../README.md) for the workspace names.
 
 ## Version bump
 
-Automatic releases are driven only by the lockstep version. Update the root `package.json`, all eight workspace manifests and `bun.lock` in one change, then merge that change to `main` on `nones-tools/agentflow`:
+Automatic releases are driven only by the lockstep version. Update the root `package.json`, all workspace manifests and `bun.lock` in one change, then merge that change to `main` on `nones-tools/agentflow`:
 
-- a version increase (for example `0.6.0` → `0.7.0`) publishes all eight packages and creates or updates `agentflow-v0.7.0` with no approval step;
+- a version increase (for example `0.6.0` → `0.7.0`) publishes all packages and creates or updates `agentflow-v0.7.0` with no approval step;
 - an unchanged version skips packing, npm and GitHub, so ordinary documentation or feature pushes run only the small plan job;
 - a version decrease, or any disagreement between the root and workspace versions, fails the plan with a clear error before anything is built.
 
@@ -28,7 +28,7 @@ bun run release:dry-run --package @nones/agentflow-core
 
 ## Automatic release on main
 
-`release.yml` runs on every push to `main`. Its `plan` job compares the lockstep version at the pushed commit (`github.sha`, checked out as `HEAD`) with the version at the previous commit (`github.event.before`), reading the root manifest and all eight workspace manifests at both commits:
+`release.yml` runs on every push to `main`. Its `plan` job compares the lockstep version at the pushed commit (`github.sha`, checked out as `HEAD`) with the version at the previous commit (`github.event.before`), reading the root manifest and all workspace manifests at both commits:
 
 - version increased → `prepare`, npm and GitHub run, using the version from the plan;
 - version unchanged → `prepare`, npm and GitHub are skipped;
@@ -47,16 +47,16 @@ GitHub processes pending jobs first-in-first-out by the time each job started wa
 Run `release.yml` on `main` and choose:
 
 - `npm: none` — only verify, pack and upload the Actions artifact. With `github_release: false` this is the dry run.
-- `npm: stage` — submit all eight verified archives to npm with the Trusted Publisher. The job prints one `npm stage approve <id>` command per package for the maintainer to approve across the set.
-- `npm: publish` — publish all eight archives with the Trusted Publisher in dependency order. This is the same action the automatic path uses.
+- `npm: stage` — submit all verified archives to npm with the Trusted Publisher. The job prints one `npm stage approve <id>` command per package for the maintainer to approve across the set.
+- `npm: publish` — publish all archives with the Trusted Publisher in dependency order. This is the same action the automatic path uses.
 - `github_release: true` — create or update the single GitHub suite release from the prepared archives. Combine it with any npm choice, or use it with `npm: none` when npm OIDC is unavailable.
-- `version` — the expected lockstep version. Leave it empty to use the checked-out version. A non-empty value must match the root and all eight workspace manifests exactly.
+- `version` — the expected lockstep version. Leave it empty to use the checked-out version. A non-empty value must match the root and all workspace manifests exactly.
 
 A real npm or GitHub release requires the canonical `nones-tools/agentflow` repository and the `main` branch. A dry run may be dispatched outside that repository or branch. npm staging or publication additionally requires `NPM_TRUSTED_PUBLISHER_ENABLED=1` in GitHub Actions variables; without it, run the GitHub-only path with `npm: none` and `github_release: true`.
 
 For an exact-SHA rerun, use **Re-run all jobs** (or **Re-run failed jobs**) on the failed workflow run: GitHub reuses the original commit and event inputs. For a fresh dispatch, run `release.yml` on `main` while `HEAD` is the commit that carries the release version, and pass the remaining actions, for example `npm: publish`, `github_release: true` and the same `version`. The jobs re-verify the prepared archives; npm treats a byte-identical existing version as already published and continues with the rest, so partial runs are safe to repeat and fill in missing package versions. Such a rerun does not restore dist-tags for versions that were already published: correct misordered `latest`/`next` tags separately. The GitHub command is idempotent and updates an existing release with `--clobber`. Do not push same-version changes before recovery finishes, because the dispatch checks out the current `main` head and the immutable suite tag must still point at the released commit.
 
-The `prepare` job checks out the planned commit, runs `bun run verify`, then packs and install-smoke-tests all eight workspaces. It guards the exact candidate and the lockstep version before writing anything: the commit must be the checked-out `HEAD`, all eight manifests plus the root must share `version`, and that version must equal the plan. It then writes one `.tgz` per workspace plus `checksums.txt` and `release.json`, and uploads them as `agentflow-release-<run_id>`.
+The `prepare` job checks out the planned commit, runs `bun run verify`, then packs and install-smoke-tests all workspaces. It guards the exact candidate and the lockstep version before writing anything: the commit must be the checked-out `HEAD`, all manifests plus the root must share `version`, and that version must equal the plan. It then writes one `.tgz` per workspace plus `checksums.txt` and `release.json`, and uploads them as `agentflow-release-<run_id>`.
 
 `release.json` records the suite, version, commit, suite tag, the suite SHA-256 (the digest of `checksums.txt`) and one `name`, `version`, `asset`, `sha256` entry per workspace. Every consumer re-reads the downloaded archives and re-checks the package identity, lockstep version, commit, asset name, tarball SHA-256 and suite SHA-256 before using them, so the Actions artifact cannot drift from the verified checkout.
 
@@ -66,7 +66,7 @@ The npm job downloads the prepared artifact, verifies the whole batch and then w
 
 Staged runs surface each staging ID in the job summary and the run log. A staging receipt confirms upload only; approve the staged versions in dependency order and check the registry afterwards. The npm step uses GitHub OIDC and `npm publish`/`npm stage publish` with `--provenance`. No npm token, shared publish secret or token fallback is configured.
 
-Configure the Trusted Publisher for every one of the eight package names on npm for owner `nones-tools`, repository `agentflow` and workflow `release.yml`, allowing both the npm stage and **npm publish** actions. The automatic path uses publish; staging remains a manual option. Set `NPM_TRUSTED_PUBLISHER_ENABLED=1` in the repository Actions variables. Use a GitHub-hosted runner, because provenance requires OIDC.
+Configure the Trusted Publisher for every one of the package names on npm for owner `nones-tools`, repository `agentflow` and workflow `release.yml`, allowing both the npm stage and **npm publish** actions. The automatic path uses publish; staging remains a manual option. Set `NPM_TRUSTED_PUBLISHER_ENABLED=1` in the repository Actions variables. Use a GitHub-hosted runner, because provenance requires OIDC.
 
 A newly configured Trusted Publisher expires if it is not used within two days (npm's trust window). After saving the trust, make the first verified publish promptly: merging a version bump triggers it automatically, or dispatch `npm: publish` with `github_release: true` for an already-verified commit. If the trust expires, reconfigure it and dispatch recovery for the same commit and version. If npm trust is not available for the batch (for example an npm `E403` response or a missing repository variable), run the workflow with `npm: none` and `github_release: true` so the GitHub suite release still ships the verified archives. A new package can also be staged and approved once by an authorized maintainer with npm 2FA, after which the Trusted Publisher covers future versions. [npm Trusted Publisher setup](https://docs.npmjs.com/trusted-publishers/) · [Approval on npm](https://docs.npmjs.com/staged-publishing/#approve-a-staged-package)
 
