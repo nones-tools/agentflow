@@ -342,16 +342,16 @@ export function auditSkillTree(name: string, files: Map<string, true>): void {
       throw new Error(`${name}: packed skill ${skill} has no SKILL.md`);
     }
   }
-  if (!files.has(`${prefix}opencode-workflows/references/authoring.md`)) {
+  if (!files.has(`${prefix}agentflow/references/authoring.md`)) {
     throw new Error(`${name}: packed skills are missing their references`);
   }
 }
 
 /** Skills every release must ship; matches `skills/descriptor.json`. */
 export const CANONICAL_SKILLS = [
+  "agentflow",
   "agentflow-beads",
   "agentflow-modules",
-  "opencode-workflows",
 ] as const;
 
 export async function pack(names: string[], destination: string) {

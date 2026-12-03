@@ -529,7 +529,7 @@ export const COMMANDS: readonly CommandDefinition[] = [
     ],
     examples: [
       "agentflow skill list",
-      "agentflow skill install opencode-workflows --target codex --scope user",
+      "agentflow skill install agentflow --target codex --scope user",
       "agentflow skill install --all --target opencode --scope project --dry-run",
     ],
     notes: [

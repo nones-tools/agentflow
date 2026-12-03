@@ -87,14 +87,12 @@ describe("packaged skill tree", () => {
     expect(report.missing).toEqual([]);
     expect(report.unlisted).toEqual([]);
     expect(report.descriptor.skills.map((skill) => skill.name)).toEqual([
+      "agentflow",
       "agentflow-beads",
       "agentflow-modules",
-      "opencode-workflows",
     ]);
     // References travel with their skill, at a stable relative path.
-    expect(report.files).toContain(
-      "opencode-workflows/references/authoring.md",
-    );
+    expect(report.files).toContain("agentflow/references/authoring.md");
     expect(report.files).toContain("agentflow-beads/SKILL.md");
   });
 
@@ -352,7 +350,7 @@ describe("target adapters", () => {
 });
 
 describe("skill command", () => {
-  const skills = ["agentflow-beads", "agentflow-modules", "opencode-workflows"];
+  const skills = ["agentflow", "agentflow-beads", "agentflow-modules"];
 
   test("uses the packaged config without touching home or project roots", async () => {
     const config = await packagedConfig(
@@ -405,7 +403,7 @@ describe("skill command", () => {
       expect(readFileAt(root, `${skill}/SKILL.md`)).toContain("---");
     }
     expect(
-      readFileAt(root, "opencode-workflows/references/authoring.md").length,
+      readFileAt(root, "agentflow/references/authoring.md").length,
     ).toBeGreaterThan(0);
     const manifest = JSON.parse(
       readFileAt(root, ".agentflow-skills/manifest.json"),
@@ -416,6 +414,30 @@ describe("skill command", () => {
     expect(manifest.root).toBe(root);
     expect(Object.keys(manifest.skills).sort()).toEqual(skills);
     expect(manifest.skills["agentflow-beads"].version).toBe("1.2.3");
+  });
+
+  test("does not remove the legacy skill directory during the rename", async () => {
+    const root = tempDir("agentflow-rename-");
+    // Deliberately use the pre-rename name: it represents a user-editable
+    // directory from an earlier release and must never be deleted implicitly.
+    writeFileAt(root, "opencode-workflows/SKILL.md", "old local copy\n");
+    const result = await runSkillCommand({
+      args: args(["install"], { target: "codex" }, ["all"]),
+      env: env(),
+      cwd: tempDir("agentflow-project-"),
+      version: "0.6.1",
+      moduleDirectory,
+      targetRoot: root,
+    });
+    expect(result.ok).toBe(true);
+    expect(readFileAt(root, "opencode-workflows/SKILL.md")).toBe(
+      "old local copy\n",
+    );
+    expect(readFileAt(root, "agentflow/SKILL.md")).toContain("---");
+    const manifest = JSON.parse(
+      readFileAt(root, ".agentflow-skills/manifest.json"),
+    ) as { skills: Record<string, unknown> };
+    expect(manifest.skills["opencode-workflows"]).toBeUndefined();
   });
 
   test("dry-run plans without writing", async () => {

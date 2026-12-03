@@ -296,16 +296,14 @@ async function smokeGlobalCli(
     await launch([
       "skill",
       "install",
-      "opencode-workflows",
+      "agentflow",
       "--target",
       target,
       "--scope",
       "user",
       "--json",
     ]);
-    if (
-      !(await Bun.file(`${home}/skills/opencode-workflows/SKILL.md`).exists())
-    ) {
+    if (!(await Bun.file(`${home}/skills/agentflow/SKILL.md`).exists())) {
       throw new Error(
         `Global CLI did not install the ${target} workflow skill`,
       );

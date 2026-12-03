@@ -2,15 +2,15 @@
   "targets": ["codex", "opencode"],
   "skills": [
     {
+      "name": "agentflow",
+      "targets": ["codex", "opencode"]
+    },
+    {
       "name": "agentflow-beads",
       "targets": ["codex", "opencode"]
     },
     {
       "name": "agentflow-modules",
-      "targets": ["codex", "opencode"]
-    },
-    {
-      "name": "opencode-workflows",
       "targets": ["codex", "opencode"]
     }
   ]

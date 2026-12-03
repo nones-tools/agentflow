@@ -170,7 +170,7 @@ global lists. Use `[]` for a list the project should clear.
 ```sh
 agentflow skill list
 agentflow skill list --json
-agentflow skill install opencode-workflows --target codex --scope user
+agentflow skill install agentflow --target codex --scope user
 agentflow skill install --all --target opencode --scope project --dry-run
 agentflow skill install --all --target codex --scope user --replace
 ```
@@ -187,6 +187,11 @@ agentflow skill install --all --target codex --scope user --replace
 - A file you edited after install is protected. An upgrade reports the
   conflict and leaves your file alone until you pass `--replace`, which writes
   a `.agentflow-backup` copy first.
+- 0.6.1 ships the authoring skill as `agentflow`; earlier releases used
+  `opencode-workflows`. Install the new name and review the old directory.
+  The installer does not delete an old skill directory it does not manage, so
+  local edits are never removed silently. Remove the legacy directory manually
+  after verifying the renamed skill.
 
 ## CLI update
 
