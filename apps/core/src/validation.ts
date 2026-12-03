@@ -106,6 +106,9 @@ export function validateRunPlan(input: unknown): ValidatedPlan {
 
   const profile = optionalString(input.profile, "plan.profile");
   const sealed = optionalBoolean(input.sealed, "plan.sealed") ?? false;
+  if (sealed && waves.some((wave) => wave.hole === true)) {
+    fail("plan.sealed", "a sealed plan cannot contain a reserved hole");
+  }
 
   const scripts = validateHandlerSteps(
     input.scripts,
@@ -253,7 +256,11 @@ function validateWave(
   const agents = input.agents.map((rawAgent, agentIndex) =>
     validateAgent(rawAgent, index, agentIndex, agentIds),
   );
-  return { id, agents };
+  const hole = optionalBoolean(input.hole, `plan.waves[${index}].hole`);
+  if (hole === true && agents.length > 0) {
+    fail(`plan.waves[${index}].hole`, "a reserved hole cannot contain agents");
+  }
+  return { id, agents, ...(hole === true ? { hole: true } : {}) };
 }
 
 function validateAgent(

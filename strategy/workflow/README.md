@@ -44,15 +44,19 @@ The input is already a `RunPlan`:
 ```ts
 {
   waves: WaveSpec[];
+  scripts?: PlanHandlerStep[];
+  gates?: PlanHandlerStep[];
   profile?: string;
   artifacts?: ArtifactDeclaration[];
   sealed?: boolean;
 }
 ```
 
-Compilation validates and deeply clones the plan. Wave IDs must be unique, agent
-IDs must be unique across the whole run, and every wave must contain at least one
-agent. Artifacts follow the same rules as the agent strategy: unique IDs, a
+Compilation validates and deeply clones the plan. Wave IDs must be unique and
+agent IDs must be unique across the whole run. A wave can contain agents,
+registered script or gate steps, or an empty reservation marked `hole: true`.
+Core waits at a hole until `append` adds work to its wave or closes it empty.
+Artifacts follow the same rules as the agent strategy: unique IDs, a
 `json`, `text` or `file` type, boolean `required` and an object `schema` when
 present. An empty unsealed plan is a valid idle queue; a sealed empty plan is
 preserved.
@@ -63,14 +67,12 @@ Through the CLI:
 
 ```ts
 const run = await flow.start({
-  strategy: "workflow",
+  strategy: workflowStrategy,
   input: plan,
 });
 
-const runId = run.id ?? run.runId;
-if (!runId) throw new Error("Missing run ID");
-await flow.waitWave(runId, "inspect");
-await flow.seal(runId);
+await flow.waitWave(run.id, "inspect");
+await flow.seal(run.id);
 ```
 
 Programmatically:

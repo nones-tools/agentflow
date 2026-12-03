@@ -52,6 +52,12 @@ export interface AgentSpec {
 export interface WaveSpec {
   id: string;
   agents: AgentSpec[];
+  /**
+   * Reserve this wave position without admitting work. A hole is persisted in
+   * order, holds every later wave, and is filled by a later `append` with the
+   * same wave id. A hole cannot declare agents.
+   */
+  hole?: boolean;
 }
 
 export type ArtifactType = "json" | "text" | "file";
@@ -464,6 +470,10 @@ export interface WaveSnapshot {
   index: number;
   status: WaveStatus;
   agents: AgentSnapshot[];
+  /** True while this wave is a reserved hole that has not been filled. */
+  hole?: boolean;
+  /** Persisted script and gate results belonging to this wave. */
+  steps?: PlanStepResult[];
 }
 
 export interface ArtifactSnapshot {
@@ -551,6 +561,10 @@ export interface EventOptions {
 
 export interface AppendRequest {
   waves: WaveSpec[];
+  /** Trusted script steps appended with these waves, keyed by their wave. */
+  scripts?: PlanHandlerStep[];
+  /** Trusted verification gates appended with these waves, keyed by their wave. */
+  gates?: PlanHandlerStep[];
 }
 
 export interface SendOptions {

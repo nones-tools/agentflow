@@ -563,6 +563,8 @@ async function dispatch(
       const typed = args as RpcActionArgs["append"];
       return engine.append(typed.id, {
         waves: typed.waves,
+        ...(typed.scripts === undefined ? {} : { scripts: typed.scripts }),
+        ...(typed.gates === undefined ? {} : { gates: typed.gates }),
       } as AppendRequest);
     }
     case "send": {
@@ -666,7 +668,20 @@ function validateActionArgs(action: string, args: unknown): unknown {
       if (!Array.isArray(object.waves)) {
         throw new AgentFlowError("ipc", "append args.waves must be an array");
       }
-      return { id: requireString(object, "id"), waves: object.waves };
+      for (const key of ["scripts", "gates"] as const) {
+        if (object[key] !== undefined && !Array.isArray(object[key])) {
+          throw new AgentFlowError(
+            "ipc",
+            `append args.${key} must be an array`,
+          );
+        }
+      }
+      return {
+        id: requireString(object, "id"),
+        waves: object.waves,
+        ...(object.scripts === undefined ? {} : { scripts: object.scripts }),
+        ...(object.gates === undefined ? {} : { gates: object.gates }),
+      };
     }
     case "send": {
       const delivery = object.delivery;

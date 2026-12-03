@@ -94,3 +94,7 @@ that needs to change the board, configure `write: true` deliberately.
 
 The [mixed-provider example](../examples/nested-pipeline.ts) runs a Codex
 planning goal, a wave of OpenCode worker goals and a final Codex review.
+
+See [dynamic workflows](dynamic-workflows.md) for registered shell steps,
+reserved waves, concurrent runs with separate Beads boards and logs by
+invocation or step attempt ID.

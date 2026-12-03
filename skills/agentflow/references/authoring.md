@@ -142,6 +142,33 @@ The server enforces the shared quota for all profiles in the same quota group. C
 
 For an agent producing a named output, declare its artifact in the run plan and specify the final JSON shape in the prompt. For example, return `{"artifacts":{"findings":[]}}` for a JSON artifact with ID `findings`. Read the result through `flow.output(runId, "findings")` or the CLI.
 
+## Dynamic steps and parallel runs
+
+Register `createShellHandler({ name, argv })` in trusted daemon configuration.
+Use `shellStrategy` for one command or include `shellStep` in a workflow's
+`scripts` list. Run these steps from a shell-only server or use a command wave
+alongside agents and `goalAgent` specifications. Choose commands by handler
+name. Pass declared dependencies to a command as JSON data with
+`stdin: "upstream"`.
+
+Use `waitWave(runId, waveId)` and read the completed wave's agent results or
+`steps[].data`. Then call `append(runId, { waves, scripts, gates })` with the
+next work. Reserve a position using `{ id, agents: [], hole: true }` and
+fill it by appending the same wave ID without `hole`. Leave the run unsealed
+until outstanding holes are resolved. An empty fill skips that branch.
+
+For concurrent workflows, start and await independent runs in `Promise.all`
+and return the array. Each branch can select its own workflow strategy,
+profile, goals, subagents and Beads SDK board. Create boards with
+`createBoard({ cwd })` for explicit repository paths.
+
+Launch independent daemons with `agentflow serve --isolate --compact` and use the
+socket and state directory in the startup record. `agentflow run --service-info`
+includes the invocation ID for `agentflow logs <invocation-id> --json`,
+including when the script fails after starting work.
+Use a shell step's attempt ID to inspect that operation. `--debug` enables
+diagnostics on stderr and reports the invocation ID at startup.
+
 ## Configured extensions and session context
 
 A trusted `agentflow.ts` or `agentflow.js` can import and instantiate

@@ -1,0 +1,44 @@
+{
+  "name": "@nones/agentflow-strategy-shell",
+  "version": "0.8.0",
+  "description": "Trusted local shell steps for AgentFlow",
+  "type": "module",
+  "main": "./src/index.ts",
+  "module": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nones-tools/agentflow.git",
+    "directory": "strategy/shell"
+  },
+  "scripts": {
+    "build": "bun build ./src/index.ts --target=bun --outdir=.tmp/build --packages external",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@nones/agentflow-core": "workspace:*"
+  },
+  "bugs": {
+    "url": "https://github.com/nones-tools/agentflow/issues"
+  },
+  "license": "MIT"
+}

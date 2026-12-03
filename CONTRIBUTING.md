@@ -71,6 +71,7 @@ separate npm package with explicit exports. Release versions are shared:
 | `strategy/agent`     | `@nones/agentflow-strategy-agent`    |
 | `strategy/workflow`  | `@nones/agentflow-strategy-workflow` |
 | `strategy/goal`      | `@nones/agentflow-strategy-goal`     |
+| `strategy/shell`     | `@nones/agentflow-strategy-shell`    |
 | `providers/opencode` | `@nones/agentflow-opencode`          |
 | `providers/codex`    | `@nones/agentflow-codex`             |
 | `modules/beads`      | `@nones/agentflow-beads`             |

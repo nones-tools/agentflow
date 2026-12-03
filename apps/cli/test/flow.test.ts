@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createFlow } from "../src/flow";
+import { createFlow, normalizeAppendPlan } from "../src/flow";
 import { CliError, TimeoutError, UsageError } from "../src/errors";
 import type {
   AgentSnapshot,
@@ -183,6 +183,50 @@ describe("flow facade", () => {
     ]);
   });
 
+  test("append forwards trusted scripts and gates from a plan", async () => {
+    const client = fakeClient();
+    const flow = createFlow(client);
+    const plan = {
+      waves: [{ id: "verify", agents: [] }],
+      scripts: [
+        {
+          id: "collect",
+          waveId: "verify",
+          kind: "script" as const,
+          handler: "builtin.collect",
+        },
+      ],
+      gates: [
+        {
+          id: "ok",
+          waveId: "verify",
+          kind: "gate" as const,
+          handler: "builtin.ok",
+        },
+      ],
+    };
+
+    await flow.append("r", plan);
+
+    expect(client.calls[0]).toEqual(["append", "r", plan]);
+    expect(normalizeAppendPlan(plan)).toEqual(plan);
+    expect(normalizeAppendPlan({ waves: [], scripts: [], gates: [] })).toEqual({
+      waves: [],
+      scripts: [],
+      gates: [],
+    });
+  });
+
+  test("append rejects a non-array scripts or gates payload", async () => {
+    const flow = createFlow(fakeClient());
+    await expect(
+      flow.append("r", { waves: [], scripts: {} } as never),
+    ).rejects.toBeInstanceOf(UsageError);
+    await expect(
+      flow.append("r", { waves: [], gates: "nope" } as never),
+    ).rejects.toBeInstanceOf(UsageError);
+  });
+
   test("append accepts canonical AgentSpec fields such as preset", async () => {
     const client = fakeClient();
     const flow = createFlow(client);
@@ -352,6 +396,54 @@ describe("flow facade", () => {
 
     const runs: RunSnapshot[] = await flow.runs();
     expect(runs.map((run) => run.id)).toEqual(["r"]);
+  });
+
+  test("status and waitWave preserve wave hole and step results", async () => {
+    const step = {
+      runId: "r",
+      waveId: "verify",
+      stepId: "collect",
+      kind: "script" as const,
+      handler: "builtin.collect",
+      handlerVersion: "1",
+      status: "succeeded" as const,
+      attemptId: "attempt-1",
+      startedAt: 1,
+      finishedAt: 2,
+    };
+    const snapshot = {
+      id: "r",
+      status: "completed",
+      waves: [
+        {
+          id: "verify",
+          index: 0,
+          status: "completed",
+          hole: false,
+          steps: [step],
+          agents: [],
+        },
+        {
+          id: "reserved",
+          index: 1,
+          status: "pending",
+          hole: true,
+          steps: [],
+          agents: [],
+        },
+      ],
+    };
+    const client = fakeClient({ status: async () => snapshot });
+    const flow = createFlow(client);
+
+    const status = await flow.status("r");
+    expect(status.waves[0]!.steps).toEqual([step]);
+    expect(status.waves[0]!.hole).toBe(false);
+    expect(status.waves[1]!.hole).toBe(true);
+
+    const wave = await flow.waitWave("r", "verify");
+    expect((wave as WaveSnapshot).steps).toEqual([step]);
+    expect((wave as WaveSnapshot).hole).toBe(false);
   });
 
   test("rejects a snapshot without an id at the wire boundary", async () => {

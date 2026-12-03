@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-strategy-agent",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Single-agent AgentFlow strategy and agent builder",
   "type": "module",
   "main": "./src/index.ts",

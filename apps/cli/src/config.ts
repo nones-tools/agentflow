@@ -109,6 +109,14 @@ export interface CliConfig {
   [key: string]: unknown;
 }
 
+/**
+ * Authoring shape accepted by `defineConfig`. A trusted-handler-only project
+ * may omit `profiles` entirely; normalized config always carries an object.
+ */
+export type CliConfigInput = Omit<CliConfig, "profiles"> & {
+  profiles?: Record<string, ConfigProfile>;
+};
+
 export interface LoadedConfig {
   config: CliConfig;
   path?: string;
@@ -297,8 +305,8 @@ export async function findConfigPath(options: {
   return plan.effective?.path;
 }
 
-export function defineConfig(config: CliConfig): CliConfig {
-  return config;
+export function defineConfig(config: CliConfigInput): CliConfig {
+  return { ...config, profiles: config.profiles ?? {} };
 }
 
 function checkPathLists(record: Record<string, unknown>, source: string): void {

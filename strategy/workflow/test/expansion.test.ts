@@ -258,14 +258,70 @@ describe("expandWorkflow", () => {
     ).toThrow(/extra/);
   });
 
-  test("rejects a round without an agent step", () => {
+  test("accepts a non-agent round filled by trusted script and gate steps", () => {
+    const expansion = expandWorkflow({
+      phases: [
+        {
+          id: "p",
+          cwd,
+          rounds: [
+            {
+              id: "checks",
+              scripts: [{ id: "collect", handler: "builtin.collect" }],
+              gates: [{ id: "ok", gate: "builtin.ok", dependsOn: ["collect"] }],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(expansion.waves).toEqual([{ id: "p/checks", agents: [] }]);
+    expect(expansion.steps.map((step) => step.kind)).toEqual([
+      "script",
+      "gate",
+    ]);
+
+    const plan = expansionToRunPlan(expansion);
+    expect(plan.waves).toEqual([{ id: "p/checks", agents: [] }]);
+    expect(plan.scripts).toEqual([
+      {
+        id: "collect",
+        waveId: "p/checks",
+        kind: "script",
+        handler: "builtin.collect",
+        dependsOn: [],
+      },
+    ]);
+    expect(plan.gates).toEqual([
+      {
+        id: "ok",
+        waveId: "p/checks",
+        kind: "gate",
+        handler: "builtin.ok",
+        dependsOn: [{ waveId: "p/checks", id: "collect" }],
+      },
+    ]);
+  });
+
+  test("rejects a round without any agent, script or gate step", () => {
     expect(() =>
       expandWorkflow({
         phases: [
           {
             id: "p",
             cwd,
-            rounds: [{ id: "r", scripts: [{ id: "s", handler: "h" }] }],
+            rounds: [{ id: "r" }],
+          },
+        ],
+      }),
+    ).toThrow(/at least one agent step/);
+    expect(() =>
+      expandWorkflow({
+        phases: [
+          {
+            id: "p",
+            cwd,
+            rounds: [{ id: "r", modules: [{ id: "m", operation: "mod.run" }] }],
           },
         ],
       }),

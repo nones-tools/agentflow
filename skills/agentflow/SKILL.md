@@ -31,6 +31,14 @@ and trust a generated TS or JS config after reviewing it.
 5. Save the run ID. Use `status`, `watch`, or `attach` to follow it. Send corrections to the original agent ID. A run can be idle and still accept work. Seal once no new work is expected.
 6. Declare machine-readable outputs in the script. Read them with `agentflow output`; confirm verification before closing linked Beads issues.
 
+Use the optional `@nones/agentflow-strategy-shell` package for a local command.
+Register each command as a trusted handler and choose it by name in a plan.
+Read agent results and shell step data with `waitWave` or `status` before
+building later steps. Reserve an empty wave with `hole: true` when the work
+will be decided later. Append the filled wave under the same ID before
+sealing. Use `Promise.all` with independent runs and return the result array
+from the script. See the [authoring guide](references/authoring.md#dynamic-steps-and-parallel-runs).
+
 ## Providers and models
 
 AgentFlow supports Codex and OpenCode. A profile selects the provider adapter,

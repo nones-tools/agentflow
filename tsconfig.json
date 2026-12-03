@@ -25,6 +25,7 @@
         "./strategy/workflow/src/index.ts"
       ],
       "@nones/agentflow-strategy-goal": ["./strategy/goal/src/index.ts"],
+      "@nones/agentflow-strategy-shell": ["./strategy/shell/src/index.ts"],
       "@nones/agentflow-beads": ["./modules/beads/src/index.ts"],
       "@nones/agentflow-beads/board": ["./modules/beads/src/board.ts"]
     }

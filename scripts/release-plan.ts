@@ -281,17 +281,22 @@ async function main() {
 }
 
 async function versionAtPushBase(commit: string) {
+  const addedManifests = [
+    "apps/web-ui/package.json",
+    "strategy/shell/package.json",
+  ];
   const tree = await git([
     "ls-tree",
     "-r",
     "--name-only",
     commit,
     "--",
-    "apps/web-ui/package.json",
+    ...addedManifests,
   ]);
-  const expectedPaths = tree.trim()
-    ? lockstepManifests
-    : lockstepManifests.filter((path) => path !== "apps/web-ui/package.json");
+  const existing = new Set(tree.trim().split("\n"));
+  const expectedPaths = lockstepManifests.filter(
+    (path) => !addedManifests.includes(path) || existing.has(path),
+  );
   const manifests = await Promise.all(
     expectedPaths.map(async (path) => ({
       path,

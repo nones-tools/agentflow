@@ -49,7 +49,8 @@ export interface ProviderComposition {
 export interface ServerHandle {
   socketPath: string;
   stateDir: string;
-  defaultProfile: string;
+  /** Omitted when serve was started for trusted non-agent handlers only. */
+  defaultProfile?: string;
   adapterIds: string[];
   /** Core's ServeHandle; the CLI owns shutdown of this handle. */
   server: unknown;
@@ -104,11 +105,15 @@ export async function startServer(
     ? { config: options.config, path: options.configPath }
     : await loadConfig({ cwd, env, explicitPath: options.configPath });
 
+  const trustedHandlers = options.handlers ?? loaded.config.handlers;
+  const hasTrustedHandlers =
+    Array.isArray(trustedHandlers) && trustedHandlers.length > 0;
+
   const defaultProfile = resolveDefaultProfile(loaded.config, {
     flag: options.profile,
     env,
   });
-  if (defaultProfile === undefined) {
+  if (defaultProfile === undefined && !hasTrustedHandlers) {
     throw new ConfigError(
       "serve needs a default profile",
       "set defaultProfile, AGENTFLOW_PROFILE, or pass --profile",
@@ -119,7 +124,7 @@ export async function startServer(
   const adapterIds = [
     ...new Set(Object.values(profiles).map((profile) => profile.adapter)),
   ].sort();
-  if (adapterIds.length === 0) {
+  if (adapterIds.length === 0 && !hasTrustedHandlers) {
     throw new ConfigError("serve needs at least one configured profile");
   }
 
@@ -132,7 +137,7 @@ export async function startServer(
     ...(loaded.config.strategies ?? []),
     ...(options.strategies ?? []),
   ]);
-  const handlers = options.handlers ?? loaded.config.handlers;
+  const handlers = trustedHandlers;
   const modules = options.modules ?? loaded.config.modules;
   const moduleCallLimit =
     options.moduleCallLimit ?? loaded.config.moduleCallLimit;
@@ -165,7 +170,7 @@ export async function startServer(
     stateDir,
     socketPath,
     profiles: resolvedProfiles,
-    defaultProfile,
+    ...(defaultProfile === undefined ? {} : { defaultProfile }),
     adapters: [...adapters.values()],
     strategies,
     ...(handlers === undefined ? {} : { handlers }),
@@ -197,7 +202,7 @@ export async function startServer(
     socketPath:
       typeof handle.socketPath === "string" ? handle.socketPath : socketPath,
     stateDir,
-    defaultProfile,
+    ...(defaultProfile === undefined ? {} : { defaultProfile }),
     adapterIds,
     server,
     close: () => close.call(server),

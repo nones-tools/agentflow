@@ -64,7 +64,12 @@ export interface RpcActionArgs {
   runs: Record<string, never>;
   status: { id: string };
   events: { id: string; after?: number; agentId?: string };
-  append: { id: string; waves: AppendRequest["waves"] };
+  append: {
+    id: string;
+    waves: AppendRequest["waves"];
+    scripts?: AppendRequest["scripts"];
+    gates?: AppendRequest["gates"];
+  };
   send: { id: string; agentId: string } & SendOptions;
   seal: { id: string };
   cancel: { id: string };

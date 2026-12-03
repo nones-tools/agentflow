@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildCoreProfiles,
+  defineConfig,
   discoverConfig,
   findConfigPath,
   loadConfig,
@@ -53,6 +54,18 @@ function tempDir(): string {
 }
 
 describe("config", () => {
+  test("defineConfig accepts a trusted-handler-only project without profiles", () => {
+    const handler = {
+      name: "builtin.collect",
+      version: "1",
+      kind: "script" as const,
+      run: async () => ({ status: "succeeded" as const }),
+    };
+    const config = defineConfig({ handlers: [handler] });
+    expect(config.profiles).toEqual({});
+    expect(config.handlers).toEqual([handler]);
+  });
+
   test("loads the default config file and validates profiles", async () => {
     const cwd = tempDir();
     await Bun.write(

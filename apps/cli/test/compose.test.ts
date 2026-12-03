@@ -1,13 +1,29 @@
-import { describe, expect, test } from "bun:test";
-import type { ProviderAdapter, Strategy } from "@nones/agentflow-core";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  PlanHandler,
+  ProviderAdapter,
+  Strategy,
+} from "@nones/agentflow-core";
 import {
   composeProviders,
   createAdapters,
   createStrategies,
   resolveCredentialReference,
+  startServer,
 } from "../src/compose";
 import type { CliConfig } from "../src/config";
 import { ProviderError } from "../src/errors";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function adapter(id: string): ProviderAdapter {
   return {
@@ -102,5 +118,49 @@ describe("provider composition", () => {
       compile: () => ({ waves: [] }),
     } satisfies Strategy;
     expect(await createStrategies([workflow])).toEqual([workflow]);
+  });
+});
+
+describe("serve composition without provider profiles", () => {
+  function tempRoot(): string {
+    const root = mkdtempSync(join(tmpdir(), "agentflow-compose-handlers-"));
+    tempDirs.push(root);
+    return root;
+  }
+
+  test("starts with trusted handlers and no profile or provider", async () => {
+    const root = tempRoot();
+    const handler: PlanHandler = {
+      name: "builtin.collect",
+      version: "1",
+      kind: "script",
+      run: () => ({ status: "succeeded" }),
+    };
+    const handle = await startServer({
+      config: { profiles: {}, handlers: [handler] },
+      cwd: root,
+      env: { HOME: root, XDG_STATE_HOME: root },
+      stateDir: join(root, "state"),
+      socketPath: join(root, "s.sock"),
+    });
+    try {
+      expect(handle.defaultProfile).toBeUndefined();
+      expect(handle.adapterIds).toEqual([]);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("keeps the incomplete-config diagnostic without trusted handlers", async () => {
+    const root = tempRoot();
+    await expect(
+      startServer({
+        config: { profiles: {} },
+        cwd: root,
+        env: { HOME: root },
+        stateDir: join(root, "state"),
+        socketPath: join(root, "s.sock"),
+      }),
+    ).rejects.toThrow("serve needs a default profile");
   });
 });

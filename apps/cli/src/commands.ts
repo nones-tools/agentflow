@@ -37,6 +37,7 @@ export const GLOBAL_OPTION_DEFINITIONS: readonly CliOptionDefinition[] = [
   { name: "json", short: "j" },
   { name: "compact" },
   { name: "quiet", short: "q" },
+  { name: "debug" },
   { name: "help", short: "h" },
   { name: "version", short: "V" },
 ];
@@ -61,16 +62,23 @@ export const COMMANDS: readonly CommandDefinition[] = [
     summary:
       "Start the local core daemon with OpenCode and the three strategies.",
     usage:
-      "agentflow serve [--config <path>] [--profile <id>] [--socket <path>] [--state-dir <path>]",
-    options_: [],
+      "agentflow serve [--isolate] [--config <path>] [--profile <id>] [--socket <path>] [--state-dir <path>]",
+    options_: [{ name: "isolate" }],
     options: [
+      option(
+        "--isolate            unique owner-only state dir and short socket for a parallel daemon",
+      ),
       option("--config <path>      JSON config file"),
       option("--profile <id>       default profile (must exist in config)"),
       option("--socket <path>      local Unix socket path"),
       option("--state-dir <path>   owner-only state directory"),
     ],
-    examples: ["agentflow serve --config agentflow.config.json"],
+    examples: [
+      "agentflow serve --config agentflow.config.json",
+      "agentflow serve --isolate --compact",
+    ],
     notes: [
+      "One safe JSON service record is printed to stdout (pid, socketPath, stateDir, defaultProfile, profiles).",
       "SIGINT and SIGTERM drain the daemon before exiting; a drain error is reported and exit code 1, never a forced success.",
       "Help is available before config is loaded: agentflow serve --help",
     ],
@@ -80,11 +88,14 @@ export const COMMANDS: readonly CommandDefinition[] = [
     summary:
       "Load a trusted TS/JS script in the CLI and call its default export with the flow facade.",
     usage:
-      "agentflow run <file.ts|file.js> [--name <label>] [--config <path>] [--profile <id>]",
-    options_: [{ name: "name", value: true }],
+      "agentflow run <file.ts|file.js> [--name <label>] [--service-info] [--config <path>] [--profile <id>]",
+    options_: [{ name: "name", value: true }, { name: "service-info" }],
     options: [
       option(
         "--name <label>       default display name for runs started by this invocation",
+      ),
+      option(
+        "--service-info       print one envelope with invocationId, runIds, socketPath, stateDir and result",
       ),
       option("--config <path>      JSON config file"),
       option(
@@ -95,11 +106,12 @@ export const COMMANDS: readonly CommandDefinition[] = [
     examples: [
       "agentflow run examples/agent.ts --config agentflow.config.json",
       "agentflow run examples/workflow.ts --name review-main",
+      "agentflow run examples/parallel.ts --service-info --compact",
     ],
     notes: [
       "Scripts are imported only in the CLI process; the daemon never evaluates them.",
       "A script-provided run name wins over --name. Names are labels: use the run ID for scripting.",
-      "A non-undefined script return value is printed as JSON.",
+      "A non-undefined script return value is printed as JSON; --service-info is the only envelope.",
     ],
   },
   {
@@ -430,7 +442,7 @@ export const COMMANDS: readonly CommandDefinition[] = [
     name: "logs",
     summary: "Page one run's diagnostic log by agent, step, level and cursor.",
     usage:
-      "agentflow logs <run-id|name> [--agent <id>] [--step <id>] [--level <level>] [--after <cursor>] [--limit <n>] [--follow]",
+      "agentflow logs <run-id|name|invocation-id|attempt-id> [--agent <id>] [--step <id>] [--level <level>] [--after <cursor>] [--limit <n>] [--follow]",
     options_: [
       { name: "agent", value: true },
       { name: "step", value: true },
@@ -450,8 +462,11 @@ export const COMMANDS: readonly CommandDefinition[] = [
     examples: [
       "agentflow logs run-123 --agent reviewer --level error",
       "agentflow logs run-123 --limit 50 --json",
+      "agentflow logs <invocation-id> --json",
+      "agentflow logs <attempt-id> --json",
     ],
     notes: [
+      "A run ID wins, then a name. An invocation ID returns every run it started in global event order; an attempt ID returns only events tagged with that attempt.",
       "Omitted, redacted, truncated, disabled and unsupported data is labelled, never shown as success.",
       "Reads the local SQLite database. The daemon can be stopped.",
     ],

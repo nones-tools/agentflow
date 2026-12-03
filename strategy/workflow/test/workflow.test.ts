@@ -92,6 +92,83 @@ describe("workflowStrategy", () => {
     );
   });
 
+  test("preserves a reserved hole wave and clones its marker", () => {
+    const input = plan([{ id: "wave-1", agents: [], hole: true }]);
+    const compiled = workflowStrategy.compile(input);
+
+    expect(compiled).toEqual(input);
+    expect(compiled.waves[0]).not.toBe(input.waves[0]);
+    expect((compiled.waves[0] as { hole?: boolean }).hole).toBe(true);
+  });
+
+  test("accepts a non-agent wave filled by a trusted script step", () => {
+    const compiled = workflowStrategy.compile(
+      plan([{ id: "verify", agents: [] }], {
+        scripts: [
+          {
+            id: "check",
+            waveId: "verify",
+            kind: "script",
+            handler: "builtin.check",
+          },
+        ],
+      }),
+    );
+
+    expect(compiled.waves).toEqual([{ id: "verify", agents: [] }]);
+    expect(compiled.scripts).toEqual([
+      {
+        id: "check",
+        waveId: "verify",
+        kind: "script",
+        handler: "builtin.check",
+      },
+    ]);
+  });
+
+  test("accepts a single non-agent wave whose trusted step omits waveId", () => {
+    expect(() =>
+      workflowStrategy.compile(
+        plan([{ id: "verify", agents: [] }], {
+          gates: [{ id: "ok", kind: "gate", handler: "builtin.ok" }],
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  test("rejects an empty wave without a hole or trusted step", () => {
+    expect(() =>
+      workflowStrategy.compile(plan([{ id: "wave-1", agents: [] }])),
+    ).toThrow(/must contain at least one agent/);
+    expect(() =>
+      workflowStrategy.compile(
+        plan([{ id: "wave-1", agents: [] }], {
+          scripts: [{ id: "s", waveId: "other", handler: "builtin.s" }],
+        }),
+      ),
+    ).toThrow(/must contain at least one agent/);
+    expect(() =>
+      workflowStrategy.compile(
+        plan([{ id: "wave-1", agents: [] }], {
+          scripts: [{ id: "s", waveId: "wave-1", source: "rm -rf /" }],
+        }),
+      ),
+    ).toThrow(/must contain at least one agent/);
+  });
+
+  test("rejects a hole marker on a wave with agents or a non-boolean value", () => {
+    expect(() =>
+      workflowStrategy.compile(
+        plan([{ id: "wave-1", agents: [agentA], hole: true }]),
+      ),
+    ).toThrow(/must be empty/);
+    expect(() =>
+      workflowStrategy.compile(
+        plan([{ id: "wave-1", agents: [], hole: "yes" }]),
+      ),
+    ).toThrow(/hole: must be a boolean/);
+  });
+
   test("rejects malformed waves", () => {
     expect(() => workflowStrategy.compile(plan([null]))).toThrow(
       /waves\[0\]: must be a plain object/,
@@ -102,9 +179,6 @@ describe("workflowStrategy", () => {
     expect(() => workflowStrategy.compile(plan([{ id: "wave-1" }]))).toThrow(
       /agents: is required/,
     );
-    expect(() =>
-      workflowStrategy.compile(plan([{ id: "wave-1", agents: [] }])),
-    ).toThrow(/must contain at least one agent/);
     expect(() =>
       workflowStrategy.compile(plan([{ id: "wave-1", agents: {} }])),
     ).toThrow(/agents: must be an array/);

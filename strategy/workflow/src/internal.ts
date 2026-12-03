@@ -22,7 +22,7 @@ const PLAN_FIELDS = [
   "gates",
   "metadata",
 ] as const;
-const WAVE_FIELDS = ["id", "agents"] as const;
+const WAVE_FIELDS = ["id", "agents", "hole"] as const;
 const AGENT_FIELDS = [
   "id",
   "prompt",
@@ -262,8 +262,48 @@ export function normalizeArtifacts(
 }
 
 /**
+ * A wave the engine may reserve without agents. Core owns the runtime meaning;
+ * the normalizer only preserves the explicit marker and validates its type.
+ */
+type WaveSpecWithHole = WaveSpec & { hole?: boolean };
+
+/**
+ * True when the plan declares at least one trusted script or gate step for the
+ * wave. An empty wave is only a valid non-agent wave when such a step exists;
+ * executable text never counts because only a handler name is accepted.
+ */
+function hasTrustedStep(
+  plan: Record<string, unknown>,
+  waveId: string,
+  waveCount: number,
+): boolean {
+  for (const key of ["scripts", "gates"] as const) {
+    const steps = plan[key];
+    if (!Array.isArray(steps)) continue;
+    for (const step of steps) {
+      if (!isRecord(step)) continue;
+      const stepWave = step.waveId;
+      const targetsWave =
+        stepWave === waveId || (stepWave === undefined && waveCount === 1);
+      if (
+        targetsWave &&
+        typeof step.handler === "string" &&
+        step.handler.trim().length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Validate and clone an untrusted RunPlan-shaped value. Wave IDs and agent IDs
  * must be unique across the whole plan because core addresses agents by ID.
+ *
+ * A wave with no agents is accepted only when it explicitly reserves a hole or
+ * when a trusted script/gate step fills it. This keeps the direct workflow path
+ * usable for non-agent plans without inventing a second plan shape.
  */
 export function normalizeRunPlan(
   value: unknown,
@@ -281,6 +321,7 @@ export function normalizeRunPlan(
 
   const waveIds = new Set<string>();
   const agentIds = new Set<string>();
+  const waveCount = record.waves.length;
 
   const waves: WaveSpec[] = record.waves.map((waveValue, waveIndex) => {
     const wavePath = `${path}.waves[${waveIndex}]`;
@@ -299,8 +340,13 @@ export function normalizeRunPlan(
     if (!Array.isArray(waveRecord.agents)) {
       fail(`${wavePath}.agents`, "must be an array");
     }
-    if (waveRecord.agents.length === 0) {
-      fail(`${wavePath}.agents`, "must contain at least one agent");
+
+    let hole: boolean | undefined;
+    if (waveRecord.hole !== undefined) {
+      if (typeof waveRecord.hole !== "boolean") {
+        fail(`${wavePath}.hole`, "must be a boolean");
+      }
+      hole = waveRecord.hole;
     }
 
     const agents = waveRecord.agents.map((agentValue, agentIndex) => {
@@ -313,7 +359,24 @@ export function normalizeRunPlan(
       return spec;
     });
 
-    return { id, agents };
+    if (agents.length === 0) {
+      if (hole === true) {
+        // A reserved hole is intentionally empty until work fills this wave.
+      } else if (!hasTrustedStep(record, id, waveCount)) {
+        fail(
+          `${wavePath}.agents`,
+          "must contain at least one agent, reserve a hole, or attach a trusted script or gate step",
+        );
+      }
+    } else if (hole === true) {
+      fail(`${wavePath}.agents`, "must be empty when the wave reserves a hole");
+    }
+
+    const wave: WaveSpecWithHole = { id, agents };
+    if (hole !== undefined) {
+      wave.hole = hole;
+    }
+    return wave;
   });
 
   const plan: RunPlan = { waves };

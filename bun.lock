@@ -10,7 +10,7 @@
     },
     "apps/cli": {
       "name": "@nones/agentflow",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "bin": {
         "agentflow": "./src/main.ts",
       },
@@ -21,11 +21,11 @@
     },
     "apps/core": {
       "name": "@nones/agentflow-core",
-      "version": "0.7.1",
+      "version": "0.8.0",
     },
     "apps/web-ui": {
       "name": "@nones/agentflow-ui",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "bin": {
         "agentflow-ui": "./src/bin.ts",
       },
@@ -43,42 +43,49 @@
     },
     "modules/beads": {
       "name": "@nones/agentflow-beads",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
     },
     "providers/codex": {
       "name": "@nones/agentflow-codex",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
     },
     "providers/opencode": {
       "name": "@nones/agentflow-opencode",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
     },
     "strategy/agent": {
       "name": "@nones/agentflow-strategy-agent",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
     },
     "strategy/goal": {
       "name": "@nones/agentflow-strategy-goal",
-      "version": "0.7.1",
+      "version": "0.8.0",
+      "dependencies": {
+        "@nones/agentflow-core": "workspace:*",
+      },
+    },
+    "strategy/shell": {
+      "name": "@nones/agentflow-strategy-shell",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
     },
     "strategy/workflow": {
       "name": "@nones/agentflow-strategy-workflow",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@nones/agentflow-core": "workspace:*",
       },
@@ -98,6 +105,8 @@
     "@nones/agentflow-strategy-agent": ["@nones/agentflow-strategy-agent@workspace:strategy/agent"],
 
     "@nones/agentflow-strategy-goal": ["@nones/agentflow-strategy-goal@workspace:strategy/goal"],
+
+    "@nones/agentflow-strategy-shell": ["@nones/agentflow-strategy-shell@workspace:strategy/shell"],
 
     "@nones/agentflow-strategy-workflow": ["@nones/agentflow-strategy-workflow@workspace:strategy/workflow"],
 

@@ -23,6 +23,7 @@ npm packages. They share one release version. See
 | `strategy/agent` (`@nones/agentflow-strategy-agent`)       | single-agent strategy and `agent()` helper                                               |
 | `strategy/workflow` (`@nones/agentflow-strategy-workflow`) | wave-based workflow strategy                                                             |
 | `strategy/goal` (`@nones/agentflow-strategy-goal`)         | same-session goal strategy                                                               |
+| `strategy/shell` (`@nones/agentflow-strategy-shell`)       | local subprocess steps and a standalone shell strategy                                   |
 | `providers/opencode` (`@nones/agentflow-opencode`)         | OpenCode local service/profile adapter                                                   |
 | `providers/codex` (`@nones/agentflow-codex`)               | Codex CLI and app-server adapter                                                         |
 | `modules/beads` (`@nones/agentflow-beads`)                 | local Beads board integration and optional AgentFlow server module                       |
@@ -37,6 +38,7 @@ argument parsing.
 - [docs/contracts.md](docs/contracts.md) — plan, strategy, provider and client contracts.
 - [Web UI](docs/web-ui.md) — optional browser console, presentation configuration and harness modules.
 - [docs/workflow-operations.md](docs/workflow-operations.md) — inspect, logs, lifecycle, config trust and updates.
+- [Dynamic shell workflows](docs/dynamic-workflows.md) — shell steps, holes, parallel operations and multiple boards.
 - [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md) — normative specs behind the operations guide.
 - [docs/modules.md](docs/modules.md) — opt-in server module interface and boundaries.
 - [docs/release.md](docs/release.md) — batch verification, dry-runs and the release workflow.

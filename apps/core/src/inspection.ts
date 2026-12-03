@@ -221,6 +221,10 @@ export interface LogRecord {
   type: string;
   waveId?: string;
   agentId?: string;
+  /** Non-agent step selected from the event payload, when recorded. */
+  stepId?: string;
+  /** Immutable step attempt selected from the event payload, when recorded. */
+  attemptId?: string;
   data?: unknown;
   /** Explicit data states so a missing body never reads as success. */
   state: "included" | "redacted" | "truncated" | "omitted";
@@ -231,15 +235,34 @@ export interface LogRecord {
   summary?: string;
 }
 
+export type LogsScope = "run" | "invocation" | "step";
+
+/** The durable identity behind `logs <attempt-id>`. */
+export interface StepAttemptScope {
+  attemptId: string;
+  waveId: string;
+  stepId: string;
+  kind: StepKind;
+  status: string;
+}
+
 export interface LogsPage {
   snapshotVersion: number;
   readOnly: true;
+  /** How the reference was resolved: a run, a script invocation or a step attempt. */
+  scope: LogsScope;
   runId: string;
+  /** All runs covered by an invocation page; one run for a run or attempt page. */
+  runIds: string[];
+  /** Present when the page was resolved from a script invocation ID. */
+  invocationId?: string;
+  /** Present when the page was resolved from a non-agent step attempt ID. */
+  step?: StepAttemptScope;
   limit: number;
   truncated: boolean;
   nextCursor: string | null;
   highWaterMark: number;
-  /** True when the cursor is past everything persisted. */
+  /** True when the cursor is past everything persisted in this scope. */
   atEnd: boolean;
   records: LogRecord[];
   /** Non-fatal projection problems (undecodable payloads, dropped bytes). */
@@ -268,6 +291,33 @@ interface CursorShape {
   id?: string;
   createdAt?: number;
   seq?: number;
+}
+
+/** The resolved reference behind one `logs` page. */
+interface LogScope {
+  mode: LogsScope;
+  /** The exact reference the caller supplied, echoed when no run id exists. */
+  selector: string;
+  runIds: string[];
+  invocationId?: string;
+  step?: StepAttemptScope;
+}
+
+/**
+ * A non-agent step event belongs to one attempt only when its payload carries
+ * that attempt identity. Older events without the field stay untagged instead
+ * of being attributed to an attempt that may not have produced them.
+ */
+function attemptEventMatches(
+  row: { wave_id: string | null; data_json: string | null },
+  step: StepAttemptScope,
+): boolean {
+  if (row.wave_id !== null && row.wave_id !== step.waveId) return false;
+  const data = parseJson(row.data_json);
+  if (!isPlainObject(data)) return false;
+  if (typeof data.attemptId !== "string") return false;
+  if (data.attemptId !== step.attemptId) return false;
+  return typeof data.stepId !== "string" || data.stepId === step.stepId;
 }
 
 /**
@@ -570,6 +620,13 @@ export class InspectionReader {
         "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
         table,
       ) !== undefined
+    );
+  }
+
+  /** Additive columns are probed so an older, un-migrated file stays readable. */
+  private hasColumn(table: string, column: string): boolean {
+    return this.all<{ name: string }>(`PRAGMA table_info("${table}")`).some(
+      (row) => row.name === column,
     );
   }
 
@@ -1348,99 +1405,248 @@ export class InspectionReader {
   // ------------------------------------------------------------------ logs
 
   /**
-   * Bounded, redacted diagnostic records for one run. `after` is an opaque
-   * cursor wrapping the stable event `seq`, so a truncated page always resumes
-   * from the last delivered record without duplicates or gaps.
+   * Bounded, redacted diagnostic records for one run, one script invocation or
+   * one non-agent step attempt. `after` is an opaque cursor wrapping the stable
+   * global event `seq`, so a truncated page always resumes from the last
+   * delivered (or skipped) record without duplicates or gaps.
+   *
+   * Legacy resolution is unchanged: an exact run id wins, then a display name.
+   * Only when neither matches does the reference resolve to a script invocation
+   * (every run it started, ordered by the global event sequence) or to a
+   * `plan_steps.attempt_id` (only events that carry that attempt identity).
    */
   readRunLogs(runRef: string, options: ReadLogsOptions = {}): LogsPage {
     const limit = boundedLimit(options.limit);
     const cursor = decodeCursor(options.after, "logs");
-    // The same selector rule as a snapshot: an exact id wins, then a name.
-    const run = this.resolveRun(runRef);
-    const runId = run.id;
-    return this.consistent(() => {
-      const highWater =
-        this.one<{ seq: number | null }>(
-          "SELECT MAX(seq) AS seq FROM events WHERE run_id = ?",
-          runId,
-        )?.seq ?? 0;
-      const params: SQLQueryBindings[] = [runId];
-      let where = "run_id = ? AND seq > ?";
-      params.push(cursor?.seq ?? 0);
-      if (options.agent !== undefined) {
-        where +=
-          " AND (agent_id = ? OR agent_id IN (SELECT id FROM agents WHERE run_id = ? AND step_key = ?))";
-        params.push(options.agent, runId, options.agent);
-      }
-      if (options.step !== undefined) {
-        where +=
-          " AND agent_id IN (SELECT id FROM agents WHERE run_id = ? AND (id = ? OR step_key = ?))";
-        params.push(runId, options.step, options.step);
-      }
-      if (options.errorsOnly === true) where += ` AND ${ERROR_EVENT_FILTER}`;
-      const rows = this.all<{
-        seq: number;
-        type: string;
-        wave_id: string | null;
-        agent_id: string | null;
-        data_json: string | null;
-        at: number;
-      }>(
-        `SELECT seq, type, wave_id, agent_id, data_json, at FROM events
-         WHERE ${where} ORDER BY seq ASC LIMIT ?`,
-        ...params,
-        limit + 1,
-      );
+    const scope = this.resolveLogScope(runRef);
+    return this.consistent(() =>
+      this.readLogsPage(scope, options, limit, cursor),
+    );
+  }
 
-      const projectionErrors: string[] = [];
-      const records: LogRecord[] = [];
-      let bytes = 0;
-      // Rows are read in ascending `seq` and a row is either delivered or ends
-      // the page, so the delivered sequence is stable, gap-free and strictly
-      // increasing. A level-filtered row is skipped and never ends the page.
-      let capped: number | undefined;
-      for (const row of rows) {
-        if (records.length >= limit) break;
-        const record = this.logRecord(row, runId, projectionErrors);
-        if (
-          options.level !== undefined &&
-          !levelMatches(record.level, options.level)
-        ) {
-          continue;
-        }
-        const size = byteLength(record);
-        if (records.length > 0 && bytes + size > INSPECTION_PAGE_MAX_BYTES) {
-          capped = row.seq;
-          break;
-        }
-        records.push(record);
-        bytes += size;
+  private resolveLogScope(selector: string): LogScope {
+    if (typeof selector !== "string" || selector.trim() === "") {
+      throw new AgentFlowError(
+        "validation",
+        "a run id, name, invocation id or step attempt id is required",
+      );
+    }
+    const byId = this.one<{ id: string }>(
+      "SELECT id FROM runs WHERE id = ?",
+      selector,
+    );
+    if (byId !== undefined) {
+      return { mode: "run", selector, runIds: [byId.id] };
+    }
+    if (this.hasColumn("runs", "name")) {
+      const byName = this.one<{ id: string }>(
+        "SELECT id FROM runs WHERE name = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        selector,
+      );
+      if (byName !== undefined) {
+        return { mode: "run", selector, runIds: [byName.id] };
       }
-      const delivered = records[records.length - 1];
-      const nextSeq = delivered?.seq ?? cursor?.seq ?? 0;
-      // `truncated` means records exist after this page, either because the
-      // limit cut the read or because the byte cap stopped an inspected row.
-      const more = rows.length > records.length || capped !== undefined;
+    }
+    if (this.hasColumn("runs", "invocation_id")) {
+      const runs = this.all<{ id: string }>(
+        "SELECT id FROM runs WHERE invocation_id = ? ORDER BY created_at ASC, id ASC",
+        selector,
+      );
+      if (runs.length > 0) {
+        return {
+          mode: "invocation",
+          selector,
+          runIds: runs.map((run) => run.id),
+          invocationId: selector,
+        };
+      }
+    }
+    if (this.hasTable("plan_steps")) {
+      const step = this.one<{
+        run_id: string;
+        wave_id: string;
+        step_id: string;
+        kind: StepKind;
+        status: string;
+        attempt_id: string;
+      }>(
+        "SELECT run_id, wave_id, step_id, kind, status, attempt_id FROM plan_steps WHERE attempt_id = ? LIMIT 1",
+        selector,
+      );
+      if (step !== undefined) {
+        return {
+          mode: "step",
+          selector,
+          runIds: [step.run_id],
+          step: {
+            attemptId: step.attempt_id,
+            waveId: step.wave_id,
+            stepId: step.step_id,
+            kind: step.kind,
+            status: step.status,
+          },
+        };
+      }
+    }
+    throw new AgentFlowError(
+      "not_found",
+      `no run, invocation or step attempt matches ${JSON.stringify(selector)}`,
+      { selector },
+    );
+  }
+
+  /** One SQL predicate for every run covered by the resolved scope. */
+  private scopeFilter(scope: LogScope): {
+    sql: string;
+    params: SQLQueryBindings[];
+  } {
+    if (scope.mode === "invocation") {
       return {
-        snapshotVersion: INSPECTION_SNAPSHOT_VERSION,
-        readOnly: true,
-        runId,
-        limit,
-        truncated: delivered !== undefined && capped !== undefined,
-        nextCursor:
-          delivered === undefined
-            ? null
-            : encodeCursor({ k: "logs", seq: nextSeq }),
-        highWaterMark: highWater,
-        atEnd: !more && nextSeq >= highWater,
-        records,
-        projectionErrors,
+        sql: "run_id IN (SELECT id FROM runs WHERE invocation_id = ?)",
+        params: [scope.invocationId as string],
       };
-    });
+    }
+    return { sql: "run_id = ?", params: [scope.runIds[0] as string] };
+  }
+
+  private readLogsPage(
+    scope: LogScope,
+    options: ReadLogsOptions,
+    limit: number,
+    cursor: CursorShape | undefined,
+  ): LogsPage {
+    const filter = this.scopeFilter(scope);
+    const highWater =
+      this.one<{ seq: number | null }>(
+        `SELECT MAX(seq) AS seq FROM events WHERE ${filter.sql}`,
+        ...filter.params,
+      )?.seq ?? 0;
+
+    const stepMismatch =
+      scope.mode === "step" &&
+      scope.step !== undefined &&
+      options.step !== undefined &&
+      options.step !== scope.step.stepId;
+
+    const params: SQLQueryBindings[] = [...filter.params, cursor?.seq ?? 0];
+    let where = `${filter.sql} AND seq > ?`;
+    if (scope.mode === "step" && scope.step !== undefined) {
+      // The attempt's own wave bounds the scan; the payload then decides the
+      // exact attempt identity.
+      where += " AND wave_id = ?";
+      params.push(scope.step.waveId);
+    }
+    if (options.agent !== undefined) {
+      where +=
+        " AND (agent_id = ? OR agent_id IN (SELECT id FROM agents WHERE " +
+        `${filter.sql} AND step_key = ?))`;
+      params.push(options.agent, ...filter.params, options.agent);
+    }
+    if (options.step !== undefined && scope.mode !== "step") {
+      where +=
+        " AND agent_id IN (SELECT id FROM agents WHERE " +
+        `${filter.sql} AND (id = ? OR step_key = ?))`;
+      params.push(...filter.params, options.step, options.step);
+    }
+    if (options.errorsOnly === true) where += ` AND ${ERROR_EVENT_FILTER}`;
+
+    const rows = stepMismatch
+      ? []
+      : this.all<{
+          run_id: string;
+          seq: number;
+          type: string;
+          wave_id: string | null;
+          agent_id: string | null;
+          data_json: string | null;
+          at: number;
+        }>(
+          `SELECT run_id, seq, type, wave_id, agent_id, data_json, at FROM events
+           WHERE ${where} ORDER BY seq ASC LIMIT ?`,
+          ...params,
+          limit + 1,
+        );
+
+    const projectionErrors: string[] = [];
+    const records: LogRecord[] = [];
+    let bytes = 0;
+    let capped: number | undefined;
+    let lastSeen: number | undefined;
+    let consumed = 0;
+    let moreRows = false;
+    // Rows are read in ascending `seq`. A row is either delivered, explicitly
+    // skipped (another attempt or a level below the filter) or ends the page.
+    // The cursor always advances past every inspected row, so an attempt page
+    // with sparse matching events cannot rescan the same prefix forever.
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index] as (typeof rows)[number];
+      lastSeen = row.seq;
+      if (records.length >= limit) {
+        moreRows = true;
+        break;
+      }
+      if (
+        scope.mode === "step" &&
+        scope.step !== undefined &&
+        !attemptEventMatches(row, scope.step)
+      ) {
+        consumed = index + 1;
+        continue;
+      }
+      const record = this.logRecord(row, projectionErrors);
+      if (scope.mode === "step" && scope.step !== undefined) {
+        record.waveId ??= scope.step.waveId;
+        record.stepId ??= scope.step.stepId;
+        record.attemptId ??= scope.step.attemptId;
+      }
+      if (
+        options.level !== undefined &&
+        !levelMatches(record.level, options.level)
+      ) {
+        consumed = index + 1;
+        continue;
+      }
+      const size = byteLength(record);
+      if (records.length > 0 && bytes + size > INSPECTION_PAGE_MAX_BYTES) {
+        capped = row.seq;
+        moreRows = true;
+        break;
+      }
+      records.push(record);
+      bytes += size;
+      consumed = index + 1;
+    }
+    const delivered = records[records.length - 1];
+    const nextSeq = delivered?.seq ?? lastSeen ?? cursor?.seq ?? 0;
+    const more = moreRows || rows.length > limit;
+    return {
+      snapshotVersion: INSPECTION_SNAPSHOT_VERSION,
+      readOnly: true,
+      scope: scope.mode,
+      runId: scope.runIds[0] ?? scope.selector,
+      runIds: [...scope.runIds],
+      ...(scope.invocationId === undefined
+        ? {}
+        : { invocationId: scope.invocationId }),
+      ...(scope.step === undefined ? {} : { step: scope.step }),
+      limit,
+      // `truncated` keeps its meaning: the byte cap ended a page that had a
+      // deliverable record. A page that only skipped rows is not truncated.
+      truncated: delivered !== undefined && capped !== undefined,
+      nextCursor:
+        delivered !== undefined || more
+          ? encodeCursor({ k: "logs", seq: nextSeq })
+          : null,
+      highWaterMark: highWater,
+      atEnd: !more,
+      records,
+      projectionErrors,
+    };
   }
 
   private logRecord(
     row: {
+      run_id: string;
       seq: number;
       type: string;
       wave_id: string | null;
@@ -1448,13 +1654,12 @@ export class InspectionReader {
       data_json: string | null;
       at: number;
     },
-    runId: string,
     projectionErrors: string[],
   ): LogRecord {
     const level = levelOf(row.type);
     const record: LogRecord = {
       seq: row.seq,
-      runId,
+      runId: row.run_id,
       at: row.at,
       level,
       type: row.type,
@@ -1473,6 +1678,10 @@ export class InspectionReader {
       record.state = "omitted";
       record.omitted = "undecodable payload";
       return record;
+    }
+    if (isPlainObject(data)) {
+      if (typeof data.stepId === "string") record.stepId = data.stepId;
+      if (typeof data.attemptId === "string") record.attemptId = data.attemptId;
     }
     const redacted = redactValue(data);
     record.data = redacted.value;

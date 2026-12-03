@@ -121,6 +121,8 @@ class ClientImpl implements Client {
     return this.call<RunSnapshot>("append", {
       id,
       waves: request.waves,
+      ...(request.scripts === undefined ? {} : { scripts: request.scripts }),
+      ...(request.gates === undefined ? {} : { gates: request.gates }),
     });
   }
 

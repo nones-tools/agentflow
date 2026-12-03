@@ -4,14 +4,14 @@ The next workflow operations contracts are in
 [docs/specs/workflow-operations](docs/specs/workflow-operations/README.md).
 The optional browser inspector has its own [Web UI specification](docs/web-ui.md).
 
-Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, three strategies, OpenCode and Codex adapters, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
+Scope includes a local Bun/TypeScript control plane, global CLI, executable TS/JS scripts, four strategies, OpenCode and Codex adapters, local Beads and declared outputs. The public repository is `nones-tools/agentflow` and the npm scope is `@nones`.
 
 ## Structure
 
 - `apps/core`: contracts, storage, scheduler, quotas, local socket server/client and generic strategy registration.
 - `apps/cli`: `agentflow` binary, trusted TS/JS script loader, config, adapter and strategy composition.
 - `apps/web-ui`: opt-in `agentflow-ui` binary, local read-only browser console and UI integration modules.
-- `strategy/{agent,workflow,goal}`: strategy implementations and reusable Agent builder.
+- `strategy/{agent,workflow,goal,shell}`: strategy implementations, reusable agent builders and trusted local commands.
 - `providers/opencode`: OpenCode v2 local service and profile adapter.
 - `providers/codex`: local Codex CLI and app-server adapter.
 - `modules/beads`: optional Beads module and local board SDK.
@@ -30,6 +30,8 @@ Development and local verification use Bun after `bun install --frozen-lockfile`
 A run and its waves/agents/turns have stable IDs. Core loads strategies through a registry, compiles a validated serializable plan, and consumes strategy decisions after turns. It knows neither provider schemas nor goal response syntax. The server persists runs, cursored events, quotas, message receipts, and artifact declarations in an owner-only directory. Use transactional persistence for state changes and events. One daemon owns each state directory. A closed CLI connection cannot cancel admitted work. On restart recover queued work and reconcile previously started turns by provider session and receipt. Uncertain actions must become `interrupted`/paused and cannot be submitted again automatically.
 
 Workflow starts first wave, runs agents in parallel with a shared quota, blocks dependent waves when a prerequisite fails, and permits atomic append to active/pending waves or at the end. Completed waves are immutable. An unsealed empty queue is `idle` and accepts more waves. Seal prevents new work and waits for admitted work. Cross-run messages require an explicit destination run and agent, record the optional source run, and are delivered to the same target session. Unsupported steer is a clear capability error or an explicitly requested queued message.
+
+A plan can reserve an empty wave as a hole. Core persists its position and waits for the script to fill or close it before admitting later waves. A script can read a completed agent or handler result and append waves, trusted scripts and gates based on that data. Shell steps use commands registered by name in trusted server configuration and have a durable attempt ID. See [dynamic workflows](docs/dynamic-workflows.md).
 
 Agent settings override strategy defaults, which override server defaults. The selected profile resolves to one adapter ID. A workflow run must use the same adapter ID across all agents and append operations. Different profiles using the same adapter are allowed. A different adapter requires a separate run. AgentFlow's scheduling and native OpenCode accounts/model providers are distinct configuration concepts. Config maps profile IDs to adapter ID, endpoint (or managed launch with local config), default model, and shared quota group. Reuse user-configured permissions and model catalogue without reading auth stores.
 

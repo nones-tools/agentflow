@@ -336,6 +336,12 @@ function stepKey(waveId: string, stepId: string): string {
 /** Bounded, JSON-safe handler data. Handlers cannot smuggle unbounded values. */
 const PLAN_STEP_DATA_MAX_BYTES = 64 * 1024;
 
+/**
+ * Persisted adapter identity of a run whose plan has no agent steps and whose
+ * engine has no profiles. No provider adapter is looked up or created.
+ */
+const HANDLER_ONLY_ADAPTER = "none";
+
 /** One declared non-agent step resolved against the trusted registry. */
 interface BoundStep {
   waveId: string;
@@ -343,6 +349,33 @@ interface BoundStep {
   handler: PlanHandler;
   dependsOn: PlanStepRef[];
   cwd: string;
+}
+
+/**
+ * Wave and step identities a plan binding may refer to. A start request supplies
+ * only its own plan; an append adds the persisted waves, agents and steps so a
+ * new step can depend on earlier work without rewriting it.
+ */
+interface PlanStepGraph {
+  /** Final wave order, including persisted waves for an append. */
+  waveOrder: ReadonlyMap<string, number>;
+  /** Persisted step keys (`waveId/stepId`) that already exist. */
+  persistedStepKeys: ReadonlySet<string>;
+  /** Agent IDs per wave, including appended agents. */
+  agentIdsByWave: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function planStepGraph(plan: ValidatedPlan): PlanStepGraph {
+  return {
+    waveOrder: new Map(plan.waves.map((wave, index) => [wave.id, index])),
+    persistedStepKeys: new Set<string>(),
+    agentIdsByWave: new Map(
+      plan.waves.map((wave) => [
+        wave.id,
+        new Set(wave.agents.map((agent) => agent.id)),
+      ]),
+    ),
+  };
 }
 
 /**
@@ -391,14 +424,18 @@ function bindHandler(
  */
 function bindPlanSteps(
   plan: ValidatedPlan,
-  planMeta: RunPlanMetadata,
+  planMeta: RunPlanMetadata | undefined,
   registry: ReadonlyMap<string, PlanHandler[]>,
+  graph: PlanStepGraph = planStepGraph(plan),
 ): { steps: BoundStep[]; blockers: string[] } {
-  const waveOrder = new Map(plan.waves.map((wave, index) => [wave.id, index]));
+  const waveOrder = graph.waveOrder;
   const declared = [...plan.scripts, ...plan.gates];
   const declaredByKey = new Map<string, PlanHandlerStep>();
   for (const step of declared) {
     const key = stepKey(step.waveId, step.id);
+    if (graph.persistedStepKeys.has(key)) {
+      throw new AgentFlowError("validation", `plan step ${key} already exists`);
+    }
     if (declaredByKey.has(key)) {
       throw new AgentFlowError("validation", `duplicate plan step ${key}`);
     }
@@ -438,7 +475,7 @@ function bindPlanSteps(
       }
       throw error;
     }
-    const meta = planMeta.steps.find(
+    const meta = planMeta?.steps.find(
       (descriptor) =>
         descriptor.kind === step.kind &&
         descriptor.waveId === waveId &&
@@ -455,23 +492,24 @@ function bindPlanSteps(
       const parent = declaredByKey.get(key);
       const parentIndex = waveOrder.get(ref.waveId)!;
       const childIndex = waveOrder.get(waveId)!;
+      const persisted = graph.persistedStepKeys.has(key);
       if (
         parentIndex > childIndex ||
-        (parent === undefined && parentIndex === childIndex)
+        (parent === undefined && parentIndex === childIndex && !persisted)
       ) {
         throw new AgentFlowError(
           "validation",
           `plan step ${step.id} cannot depend on ${key} before its admission`,
         );
       }
-      if (
-        parent === undefined &&
-        !plan.waves[parentIndex]?.agents.some((agent) => agent.id === ref.id)
-      ) {
-        throw new AgentFlowError(
-          "validation",
-          `plan step ${step.id} has unknown dependency ${key}`,
-        );
+      if (parent === undefined && !persisted) {
+        const agentExists = graph.agentIdsByWave.get(ref.waveId)?.has(ref.id);
+        if (!agentExists) {
+          throw new AgentFlowError(
+            "validation",
+            `plan step ${step.id} has unknown dependency ${key}`,
+          );
+        }
       }
       return { waveId: ref.waveId, id: ref.id };
     });
@@ -816,7 +854,7 @@ export class EngineImpl implements Engine {
       );
     }
     const plan = validateRunPlan(rawPlan);
-    const runProfile = this.profileFor(request.profile ?? plan.profile);
+    const runProfile = this.selectRunProfile(request.profile, plan);
     const planMeta = derivePlanMetadata(plan, strategy);
     const binding = bindPlanSteps(plan, planMeta, this.handlers);
     if (binding.blockers.length > 0) {
@@ -838,6 +876,12 @@ export class EngineImpl implements Engine {
     const resolved: ResolvedAgent[] = [];
     for (const wave of plan.waves) {
       for (const spec of wave.agents) {
+        if (runProfile === undefined) {
+          throw new AgentFlowError(
+            "validation",
+            `agent ${spec.id} needs a configured profile`,
+          );
+        }
         resolved.push(this.resolveAgent(spec, runProfile, strategy));
       }
     }
@@ -848,9 +892,11 @@ export class EngineImpl implements Engine {
         id: runId,
         strategy: strategy.id,
         requestJson: toJson(request),
-        profileId: runProfile.id,
-        profileJson: toJson(runProfile),
-        adapter: runProfile.adapter,
+        ...(runProfile === undefined ? {} : { profileId: runProfile.id }),
+        ...(runProfile === undefined
+          ? {}
+          : { profileJson: toJson(runProfile) }),
+        adapter: runProfile?.adapter ?? HANDLER_ONLY_ADAPTER,
         sealed: plan.sealed,
         status: "idle",
         createdAt: now,
@@ -871,6 +917,7 @@ export class EngineImpl implements Engine {
           status: "pending",
           createdAt: now,
           phaseId: phaseByWave.get(wave.id),
+          hole: wave.hole === true,
         });
         index += 1;
         for (const spec of wave.agents) {
@@ -929,8 +976,8 @@ export class EngineImpl implements Engine {
         origin: { daemon: this.generation },
         data: {
           strategy: strategy.id,
-          profile: runProfile.id,
-          adapter: runProfile.adapter,
+          profile: runProfile?.id ?? null,
+          adapter: runProfile?.adapter ?? HANDLER_ONLY_ADAPTER,
           sealed: plan.sealed,
           waves: plan.waves.length,
           agents: resolved.length,
@@ -999,11 +1046,11 @@ export class EngineImpl implements Engine {
         "append request.waves must be an array",
       );
     }
-    const plan = validateRunPlan({ waves: request.waves });
-    const runProfile =
-      run.profile_json === null
-        ? this.profileFor()
-        : fromJson<Profile>(run.profile_json, this.profileFor());
+    const plan = validateRunPlan({
+      waves: request.waves,
+      ...(request.scripts === undefined ? {} : { scripts: request.scripts }),
+      ...(request.gates === undefined ? {} : { gates: request.gates }),
+    });
     const runStrategy = this.strategies.get(run.strategy);
     if (runStrategy === undefined) {
       throw new AgentFlowError(
@@ -1011,68 +1058,156 @@ export class EngineImpl implements Engine {
         `run strategy ${run.strategy} is no longer registered`,
       );
     }
+    const appendsAgents = plan.waves.some((wave) => wave.agents.length > 0);
+    let runProfile: Profile | undefined;
+    if (run.profile_json !== null) {
+      runProfile = fromJson<Profile>(run.profile_json, this.profileFor());
+    } else if (appendsAgents) {
+      throw new AgentFlowError(
+        "validation",
+        `run ${id} has no profile; an agent step cannot be appended`,
+      );
+    }
 
-    const existingWaves = new Map(
-      this.store.getWaveRows(id).map((wave) => [wave.id, wave]),
+    const waveRows = this.store.getWaveRows(id);
+    const existingWaves = new Map(waveRows.map((wave) => [wave.id, wave]));
+    const existingAgentRows = this.store.getAgentRows(id);
+    const existingAgentIds = new Set(
+      existingAgentRows.map((agent) => agent.id),
     );
-    const existingAgents = new Set(
-      this.store.getAgentRows(id).map((agent) => agent.id),
+    const existingStepRows = this.store.getPlanStepRows(id);
+    const persistedStepKeys = new Set(
+      existingStepRows.map((row) => stepKey(row.wave_id, row.step_id)),
     );
-    let nextIndex = this.store.getWaveRows(id).length;
+    let nextIndex = waveRows.length;
     const now = Date.now();
 
     interface PendingWave {
       wave: WaveSpec;
-      existing: boolean;
+      existing: (typeof waveRows)[number] | undefined;
       index: number;
       resolved: ResolvedAgent[];
+      resolveHole: boolean;
     }
     const pending: PendingWave[] = [];
     for (const wave of plan.waves) {
       const existing = existingWaves.get(wave.id);
       if (existing !== undefined) {
-        if (
-          existing.status === "completed" ||
-          existing.status === "failed" ||
-          existing.status === "blocked" ||
-          existing.status === "cancelled"
-        ) {
-          throw new AgentFlowError(
-            "conflict",
-            `wave ${wave.id} is ${existing.status} and is immutable`,
-          );
+        if (existing.hole === 1) {
+          if (wave.hole === true) {
+            throw new AgentFlowError(
+              "conflict",
+              `wave ${wave.id} is already a reserved hole`,
+            );
+          }
+        } else {
+          if (wave.hole === true) {
+            throw new AgentFlowError(
+              "conflict",
+              `wave ${wave.id} already exists and cannot become a reserved hole`,
+            );
+          }
+          if (TERMINAL_WAVE.has(existing.status)) {
+            throw new AgentFlowError(
+              "conflict",
+              `wave ${wave.id} is ${existing.status} and is immutable`,
+            );
+          }
         }
       }
       for (const spec of wave.agents) {
-        if (existingAgents.has(spec.id)) {
+        if (existingAgentIds.has(spec.id)) {
           throw new AgentFlowError(
             "validation",
             `agent id ${spec.id} already exists in run ${id}`,
           );
         }
-        existingAgents.add(spec.id);
+        if (persistedStepKeys.has(stepKey(wave.id, spec.id))) {
+          throw new AgentFlowError(
+            "validation",
+            `agent id ${spec.id} collides with a plan step in wave ${wave.id}`,
+          );
+        }
+        existingAgentIds.add(spec.id);
       }
-      const resolved = wave.agents.map((spec) =>
-        this.resolveAgent(spec, runProfile, runStrategy),
-      );
+      const resolved =
+        runProfile === undefined
+          ? []
+          : wave.agents.map((spec) =>
+              this.resolveAgent(spec, runProfile as Profile, runStrategy),
+            );
       pending.push({
         wave,
-        existing: existing !== undefined,
+        existing,
         index: existing === undefined ? nextIndex : existing.idx,
         resolved,
+        resolveHole: existing?.hole === 1 && wave.hole !== true,
       });
       if (existing === undefined) nextIndex += 1;
     }
 
+    // A new handler step may only target a wave that has not started yet. A
+    // running wave already executed its step phase, and a terminal wave is
+    // immutable, so either target would strand the step without running it.
+    for (const step of [...plan.scripts, ...plan.gates]) {
+      const target = existingWaves.get(step.waveId);
+      if (
+        target !== undefined &&
+        (target.status === "running" || TERMINAL_WAVE.has(target.status))
+      ) {
+        throw new AgentFlowError(
+          "conflict",
+          `wave ${step.waveId} is ${target.status}; a handler step cannot be appended to it`,
+        );
+      }
+    }
+
+    const waveOrder = new Map(waveRows.map((wave) => [wave.id, wave.idx]));
+    const agentIdsByWave = new Map<string, Set<string>>();
+    for (const wave of waveRows) {
+      agentIdsByWave.set(wave.id, new Set<string>());
+    }
+    for (const agent of existingAgentRows) {
+      agentIdsByWave.get(agent.wave_id)?.add(agent.id);
+    }
+    for (const entry of pending) {
+      if (entry.existing === undefined) {
+        waveOrder.set(entry.wave.id, entry.index);
+      }
+      const ids = agentIdsByWave.get(entry.wave.id) ?? new Set<string>();
+      for (const spec of entry.wave.agents) ids.add(spec.id);
+      agentIdsByWave.set(entry.wave.id, ids);
+    }
+
+    const binding = bindPlanSteps(plan, undefined, this.handlers, {
+      waveOrder,
+      persistedStepKeys,
+      agentIdsByWave,
+    });
+    if (binding.blockers.length > 0) {
+      throw new AgentFlowError("validation", binding.blockers.join(", "));
+    }
+    for (const entry of binding.steps) {
+      if (agentIdsByWave.get(entry.waveId)?.has(entry.step.id)) {
+        throw new AgentFlowError(
+          "validation",
+          `plan step ${stepKey(entry.waveId, entry.step.id)} collides with an agent id`,
+        );
+      }
+    }
+
     this.store.tx(() => {
       for (const entry of pending) {
-        if (!entry.existing) {
+        if (entry.existing === undefined) {
           this.store.insertWave(id, {
             id: entry.wave.id,
             index: entry.index,
             status: "pending",
             createdAt: now,
+            hole: entry.wave.hole === true,
           });
+        } else if (entry.resolveHole) {
+          this.store.updateWave(id, entry.wave.id, { hole: 0 });
         }
         for (const spec of entry.wave.agents) {
           const match = entry.resolved.find(
@@ -1106,8 +1241,27 @@ export class EngineImpl implements Engine {
         this.store.emit({
           runId: id,
           waveId: entry.wave.id,
-          type: entry.existing ? "wave.appended" : "wave.added",
-          data: { agents: entry.wave.agents.map((agent) => agent.id) },
+          type: entry.existing === undefined ? "wave.added" : "wave.appended",
+          data: {
+            agents: entry.wave.agents.map((agent) => agent.id),
+            ...(entry.existing === undefined && entry.wave.hole === true
+              ? { hole: true }
+              : {}),
+            ...(entry.resolveHole ? { resolved: true } : {}),
+          },
+        });
+      }
+      for (const entry of binding.steps) {
+        this.store.insertPlanStep(id, {
+          waveId: entry.waveId,
+          stepId: entry.step.id,
+          kind: entry.step.kind,
+          handler: entry.step.handler,
+          handlerVersion: entry.step.handlerVersion as string,
+          cwd: entry.cwd,
+          dependsOn: entry.dependsOn,
+          attemptId: newId("attempt"),
+          startedAt: now,
         });
       }
       this.store.emit({
@@ -1119,6 +1273,8 @@ export class EngineImpl implements Engine {
             (total, wave) => total + wave.agents.length,
             0,
           ),
+          scripts: plan.scripts.length,
+          gates: plan.gates.length,
         },
       });
     });
@@ -1266,6 +1422,15 @@ export class EngineImpl implements Engine {
     const run = this.requireRun(id);
     if (run.status === "cancelled") {
       throw new AgentFlowError("conflict", `run ${id} is cancelled`);
+    }
+    const openHoles = this.store
+      .getWaveRows(id)
+      .filter((wave) => wave.hole === 1);
+    if (openHoles.length > 0) {
+      throw new AgentFlowError(
+        "conflict",
+        `run ${id} has open reserved wave${openHoles.length === 1 ? "" : "s"} ${openHoles.map((wave) => wave.id).join(", ")}; append them before sealing`,
+      );
     }
     if (run.sealed === 0) {
       this.store.tx(() => {
@@ -1792,11 +1957,17 @@ export class EngineImpl implements Engine {
     const planDigest = digest("plan", plan);
     const runProfile =
       run.profile_json === null
-        ? this.profileFor()
+        ? this.selectRunProfile(undefined, plan)
         : fromJson<Profile>(run.profile_json, this.profileFor());
     const resolved: ResolvedAgent[] = [];
     for (const wave of plan.waves) {
       for (const spec of wave.agents) {
+        if (runProfile === undefined) {
+          throw new AgentFlowError(
+            "validation",
+            `agent ${spec.id} needs a configured profile`,
+          );
+        }
         resolved.push(this.resolveAgent(spec, runProfile, strategy));
       }
     }
@@ -1872,9 +2043,11 @@ export class EngineImpl implements Engine {
         id: successorId,
         strategy: strategy.id,
         requestJson: toJson({ ...request, input: plan, apply: true }),
-        profileId: runProfile.id,
-        profileJson: toJson(runProfile),
-        adapter: runProfile.adapter,
+        ...(runProfile === undefined ? {} : { profileId: runProfile.id }),
+        ...(runProfile === undefined
+          ? {}
+          : { profileJson: toJson(runProfile) }),
+        adapter: runProfile?.adapter ?? HANDLER_ONLY_ADAPTER,
         sealed: plan.sealed === true,
         status: "idle",
         createdAt: now,
@@ -1896,6 +2069,7 @@ export class EngineImpl implements Engine {
           status: "pending",
           createdAt: now,
           phaseId: meta.steps.find((step) => step.waveId === wave.id)?.phaseId,
+          hole: wave.hole === true,
         });
         index += 1;
         for (const spec of wave.agents) {
@@ -1977,8 +2151,8 @@ export class EngineImpl implements Engine {
         origin: { daemon: this.generation, actionId: effectiveId, revision },
         data: {
           strategy: strategy.id,
-          profile: runProfile.id,
-          adapter: runProfile.adapter,
+          profile: runProfile?.id ?? null,
+          adapter: runProfile?.adapter ?? HANDLER_ONLY_ADAPTER,
           sealed: plan.sealed === true,
           waves: plan.waves.length,
           agents: resolved.length,
@@ -2302,6 +2476,28 @@ export class EngineImpl implements Engine {
         return;
       }
 
+      // A reserved hole holds itself and every later wave until `append`
+      // resolves it with the same wave id. Waiting here is deliberate: nothing
+      // is admitted and no loop reschedules, so an open hole cannot busy-spin.
+      if (actionable.hole === 1) {
+        const current = this.store.getRunRow(runId);
+        if (current !== undefined && current.status === "running") {
+          this.store.tx(() => {
+            this.store.updateRun(runId, {
+              status: "idle",
+              error: null,
+              updated_at: Date.now(),
+            });
+            this.store.emit({
+              runId,
+              type: "run.idle",
+              data: { reason: "hole_waiting", waveId: actionable.id },
+            });
+          });
+        }
+        return;
+      }
+
       const earlier = waves.filter((wave) => wave.idx < actionable.idx);
       if (
         earlier.some(
@@ -2495,7 +2691,13 @@ export class EngineImpl implements Engine {
             runId,
             waveId,
             type: `step.failed`,
-            data: { stepId, kind: row.kind, error: failure.message },
+            data: {
+              waveId,
+              stepId,
+              kind: row.kind,
+              attemptId: row.attempt_id,
+              error: failure.message,
+            },
           });
         });
       }
@@ -2538,6 +2740,7 @@ export class EngineImpl implements Engine {
         waveId,
         type: "step.started",
         data: {
+          waveId,
           stepId,
           kind: row.kind,
           handler: row.handler,
@@ -2604,7 +2807,12 @@ export class EngineImpl implements Engine {
             runId,
             waveId,
             type: "step.cancelled",
-            data: { stepId, kind: row.kind },
+            data: {
+              waveId,
+              stepId,
+              kind: row.kind,
+              attemptId: row.attempt_id,
+            },
           });
         });
         return;
@@ -2620,7 +2828,13 @@ export class EngineImpl implements Engine {
           runId,
           waveId,
           type: "step.failed",
-          data: { stepId, kind: row.kind, error: (error as Error).message },
+          data: {
+            waveId,
+            stepId,
+            kind: row.kind,
+            attemptId: row.attempt_id,
+            error: (error as Error).message,
+          },
         });
       });
       return;
@@ -2660,10 +2874,12 @@ export class EngineImpl implements Engine {
         waveId,
         type: `step.${normalized.status}`,
         data: {
+          waveId,
           stepId,
           kind: row.kind,
           handler: row.handler,
           handlerVersion: row.handler_version,
+          attemptId,
           ...(normalized.passed === undefined
             ? {}
             : { passed: normalized.passed }),
@@ -2692,7 +2908,13 @@ export class EngineImpl implements Engine {
         runId,
         waveId,
         type: "step.blocked",
-        data: { stepId: row.step_id, kind: row.kind, reason },
+        data: {
+          waveId,
+          stepId: row.step_id,
+          kind: row.kind,
+          attemptId: row.attempt_id,
+          reason,
+        },
       });
     });
   }
@@ -2719,7 +2941,13 @@ export class EngineImpl implements Engine {
         runId,
         waveId,
         type: "step.interrupted",
-        data: { stepId, kind: row.kind, reason },
+        data: {
+          waveId,
+          stepId,
+          kind: row.kind,
+          attemptId: row.attempt_id,
+          reason,
+        },
       });
       this.store.appendRecovery(runId, {
         daemon: this.generation,
@@ -2786,6 +3014,7 @@ export class EngineImpl implements Engine {
   }
 
   private async executeWave(runId: string, waveId: string): Promise<void> {
+    if (this.store.getWaveRow(runId, waveId)?.hole === 1) return;
     while (!this.closed && !this.draining()) {
       const run = this.store.getRunRow(runId);
       if (
@@ -4540,6 +4769,23 @@ export class EngineImpl implements Engine {
       throw new AgentFlowError("validation", `profile ${id} is not configured`);
     }
     return profile;
+  }
+
+  /**
+   * Profile for a plan's run. A plan with no agent step can run without any
+   * configured profile: no adapter is resolved, so a handler-only workflow is
+   * executable on a daemon that carries no provider configuration. Any named
+   * profile, or any agent step, still requires a configured profile.
+   */
+  private selectRunProfile(
+    explicit: string | undefined,
+    plan: ValidatedPlan,
+  ): Profile | undefined {
+    const named = explicit ?? plan.profile;
+    if (named !== undefined) return this.profileFor(named);
+    if (this.profiles.size > 0) return this.profileFor();
+    if (plan.waves.every((wave) => wave.agents.length === 0)) return undefined;
+    return this.profileFor();
   }
 
   private requireRun(id: string): NonNullable<ReturnType<Store["getRunRow"]>> {

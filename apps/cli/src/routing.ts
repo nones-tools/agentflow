@@ -10,7 +10,15 @@ import { parseIntegerOption } from "./args";
 import { CliError, NotFoundError, TimeoutError, UsageError } from "./errors";
 import { createFlow, type FlowOptions } from "./flow";
 import { loadScript } from "./script";
+import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  resolveAgentflowHome,
+  shortComplementaryDirectory,
+} from "./config-discovery";
+import { stableStringify } from "./json";
+import type { Env } from "./config";
 import type {
   AmendInput,
   ClientLike,
@@ -19,6 +27,7 @@ import type {
   OperatorOptions,
   RunRequest,
   RunSnapshot,
+  Writer,
 } from "./types";
 
 /** Sleep/clock seams so wait loops are deterministic in tests. */
@@ -151,6 +160,115 @@ export function parseDuration(
   const ms = amount * multiplier;
   if (!Number.isSafeInteger(ms)) throw new UsageError(`${label} is too large`);
   return ms;
+}
+
+// ------------------------------------------------------- diagnostics/service
+
+export type DebugSink = (
+  scope: string,
+  event: string,
+  data?: Record<string, unknown>,
+) => void;
+
+/** Keys that must never reach a diagnostic line, even if a caller passes them. */
+const DEBUG_FORBIDDEN =
+  /^(env|environment|prompt|prompts|credential|credentials|secret|token|password|authorization|config|payload|providerpayload|apikey|apikeyid)$/i;
+const DEBUG_STRING_MAX = 200;
+
+/**
+ * One structured JSON diagnostic line per event on stderr. Disabled calls are a
+ * no-op, so call sites stay readable. Values are bounded and credential-shaped
+ * or prompt-shaped keys are dropped; no environment or provider payload is
+ * ever passed here.
+ */
+export function createDebugSink(
+  writer: Writer,
+  enabled: boolean,
+  now: () => number = Date.now,
+): DebugSink {
+  if (!enabled) return () => {};
+  return (scope, event, data) => {
+    const extra =
+      data === undefined
+        ? {}
+        : (safeDiagnostic(data, 0) as Record<string, unknown>);
+    writer.write(
+      `${stableStringify(
+        {
+          level: "debug",
+          ts: new Date(now()).toISOString(),
+          scope,
+          event,
+          ...extra,
+        },
+        true,
+      )}\n`,
+    );
+  };
+}
+
+function safeDiagnostic(value: unknown, depth: number): unknown {
+  if (value === null || value === undefined) return value;
+  const kind = typeof value;
+  if (kind === "string") {
+    const text = value as string;
+    return text.length > DEBUG_STRING_MAX
+      ? `${text.slice(0, DEBUG_STRING_MAX)}…`
+      : text;
+  }
+  if (kind === "number" || kind === "boolean") return value;
+  if (kind !== "object") return String(value);
+  if (depth >= 3) return "[truncated]";
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((entry) => safeDiagnostic(entry, depth + 1));
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (DEBUG_FORBIDDEN.test(key)) continue;
+    if (entry === undefined) continue;
+    result[key] = safeDiagnostic(entry, depth + 1);
+  }
+  return result;
+}
+
+export interface IsolatedService {
+  stateDir: string;
+  socketPath: string;
+}
+
+/**
+ * Allocate a fresh owner-only state directory under
+ * `<agentflow-home>/instances` and a short Unix socket under the temp root for
+ * one parallel daemon.
+ *
+ * The OS names the instance directory uniquely, so two isolated daemons never
+ * share a lock, database or socket, and the durable state stays in the normal
+ * AgentFlow home where a later `logs`/`inspect` can reopen it from the startup
+ * record. Only the socket lives under a short temp complement because
+ * `sun_path` is limited to about 100 bytes.
+ */
+export function allocateIsolatedService(
+  options: { env?: Env; home?: string; socketRoot?: string } = {},
+): IsolatedService {
+  const env = options.env ?? Bun.env;
+  const home = options.home ?? resolveAgentflowHome(env);
+  const instances = join(home, "instances");
+  mkdirSync(instances, { recursive: true, mode: 0o700 });
+  chmodSync(instances, 0o700);
+  const stateDir = mkdtempSync(join(instances, "instance-"));
+  chmodSync(stateDir, 0o700);
+  const socketPath = join(
+    shortComplementaryDirectory(stateDir, env, options.socketRoot ?? tmpdir()),
+    "s.sock",
+  );
+  const bytes = new TextEncoder().encode(socketPath).length;
+  if (bytes > 100) {
+    throw new UsageError(
+      `isolated socket path is ${bytes} bytes; Unix sockets must be at most 100 bytes`,
+      "set TMPDIR to a shorter directory",
+    );
+  }
+  return { stateDir, socketPath };
 }
 
 const DEFAULT_WAIT_POLL_MS = 50;
@@ -357,7 +475,14 @@ export async function runScript(options: {
   flowOptions?: FlowOptions;
   /** Invocation identity seam for tests; a fresh UUID is minted when omitted. */
   invocationId?: string;
-}): Promise<{ result: unknown; provenance: Record<string, unknown> }> {
+  /** Caller-owned launch buffer, still populated when the script throws. */
+  runIds?: string[];
+}): Promise<{
+  result: unknown;
+  provenance: Record<string, unknown>;
+  /** Runs started by this invocation, in launch order. */
+  runIds: string[];
+}> {
   const loader = options.load ?? loadScript;
   const script = await loader(options.scriptPath, options.cwd);
   const invocationId = options.invocationId ?? crypto.randomUUID();
@@ -367,6 +492,7 @@ export async function runScript(options: {
     ...(options.flowOptions ?? {}),
   });
   const applied: string[] = [];
+  const runIds = options.runIds ?? [];
   const flow = withRunDefaults(
     base,
     {
@@ -376,6 +502,7 @@ export async function runScript(options: {
       ...(digest !== undefined ? { scriptDigest: digest } : {}),
     },
     applied,
+    runIds,
   );
   const result = await script.fn(flow);
   return {
@@ -386,6 +513,7 @@ export async function runScript(options: {
       invocationId,
       defaults: applied,
     },
+    runIds,
   };
 }
 
@@ -398,6 +526,7 @@ function withRunDefaults(
     invocationId: string;
   },
   applied: string[],
+  runIds: string[],
 ): FlowFacade {
   return {
     ...flow,
@@ -429,7 +558,12 @@ function withRunDefaults(
       if (resolved.invocationId === undefined) {
         resolved.invocationId = defaults.invocationId;
       }
-      return flow.start(resolved as RunRequest);
+      const snapshot = await flow.start(resolved as RunRequest);
+      const id = snapshot?.id ?? snapshot?.runId;
+      if (typeof id === "string" && id.length > 0 && !runIds.includes(id)) {
+        runIds.push(id);
+      }
+      return snapshot;
     },
   };
 }

@@ -268,10 +268,15 @@ function expand(
         onRoundStep: (step) => round.steps.push(step),
       });
 
-      if (agents.length === 0) {
+      if (
+        agents.length === 0 &&
+        !round.steps.some(
+          (step) => step.kind === "script" || step.kind === "gate",
+        )
+      ) {
         fail(
           `${roundPath}`,
-          "must contain at least one agent step; script, gate and module steps attach to the round wave",
+          "must contain at least one agent step, or a trusted script or gate step when the round has no agents",
         );
       }
       phase.rounds.push(round);
@@ -295,14 +300,33 @@ function expand(
   validateDependencies(steps, `${path}`);
 
   // Final guard: the expansion must convert into a RunPlan the engine accepts.
+  // Trusted handler steps are included so a non-agent-only round is validated
+  // against the same plan shape core receives.
   const profile = expectOptionalString(record.profile, `${path}.profile`);
   const sealed = record.sealed as boolean | undefined;
+  const guardSteps = steps
+    .filter((step) => step.kind === "script" || step.kind === "gate")
+    .map((step) => {
+      if (step.handler === undefined) {
+        fail(step.key, "must have a registered handler reference");
+      }
+      return {
+        id: step.key,
+        waveId: step.wave,
+        kind: step.kind,
+        handler: step.handler,
+      };
+    });
+  const guardScripts = guardSteps.filter((step) => step.kind === "script");
+  const guardGates = guardSteps.filter((step) => step.kind === "gate");
   try {
     normalizeRunPlan(
       {
         waves,
         ...(profile === undefined ? {} : { profile }),
         ...(sealed === undefined ? {} : { sealed }),
+        ...(guardScripts.length === 0 ? {} : { scripts: guardScripts }),
+        ...(guardGates.length === 0 ? {} : { gates: guardGates }),
       },
       `${path}`,
     );

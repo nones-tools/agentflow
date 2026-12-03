@@ -5,6 +5,7 @@ import type {
   AgentResultSnapshot,
   AgentSnapshot,
   AgentStatus,
+  AppendPlan,
   ArtifactSnapshot,
   ClientLike,
   EventsOptions,
@@ -205,10 +206,10 @@ export function createFlow(
 
     async append(
       runId: string,
-      wavesOrPlan: WaveSpec[] | { waves: WaveSpec[] } | WaveSpec,
+      wavesOrPlan: AppendPlan | WaveSpec[] | WaveSpec,
     ): Promise<RunSnapshot> {
       return asSnapshot(
-        await client.append(runId, { waves: normalizeWaves(wavesOrPlan) }),
+        await client.append(runId, normalizeAppendPlan(wavesOrPlan)),
       );
     },
 
@@ -438,22 +439,55 @@ function strategyId(value: StrategyRef): string {
   );
 }
 
-export function normalizeWaves(input: unknown): WaveSpec[] {
-  if (Array.isArray(input)) return input;
+/**
+ * Normalize an append source into the core request shape. Arrays and single
+ * waves keep working; a plan object forwards `scripts` and `gates` unchanged so
+ * trusted non-agent steps are never dropped at the CLI boundary.
+ */
+export function normalizeAppendPlan(input: unknown): AppendPlan {
+  if (Array.isArray(input)) return { waves: input as WaveSpec[] };
   if (input && typeof input === "object") {
     const candidate = input as {
       waves?: unknown;
       agents?: unknown;
       id?: unknown;
+      scripts?: unknown;
+      gates?: unknown;
     };
-    if (Array.isArray(candidate.waves)) return candidate.waves as WaveSpec[];
+    if (Array.isArray(candidate.waves)) {
+      const plan: AppendPlan = { waves: candidate.waves as WaveSpec[] };
+      copyAppendSteps(plan, candidate, "scripts");
+      copyAppendSteps(plan, candidate, "gates");
+      return plan;
+    }
     if (Array.isArray(candidate.agents) && typeof candidate.id === "string") {
-      return [input as WaveSpec];
+      return { waves: [input as WaveSpec] };
     }
   }
   throw new UsageError(
     "append requires an array of waves or an object with a waves array",
   );
+}
+
+function copyAppendSteps(
+  plan: AppendPlan,
+  source: { scripts?: unknown; gates?: unknown },
+  key: "scripts" | "gates",
+): void {
+  const value = source[key];
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    throw new UsageError(`append plan ${key} must be an array`);
+  }
+  plan[key] = value as NonNullable<AppendPlan[typeof key]>;
+}
+
+/**
+ * Legacy waves-only view. Prefer `normalizeAppendPlan`: this helper cannot
+ * carry `scripts` or `gates`, so an append caller must forward the full plan.
+ */
+export function normalizeWaves(input: unknown): WaveSpec[] {
+  return normalizeAppendPlan(input).waves;
 }
 
 export function normalizeEvents(result: unknown): AgentFlowEvent[] {
@@ -639,12 +673,18 @@ function normalizeWave(
     status = normalizeWaveStatus(nestedStatus);
   }
 
-  return {
+  const wave: WaveSnapshot = {
     id,
     index: finiteNumber(value, "index") ?? index,
     status,
     agents: normalizeAgentSnapshots(value.agents, id) ?? [],
   };
+  const hole = booleanValue(value, "hole");
+  if (hole !== undefined) wave.hole = hole;
+  if (Array.isArray(value.steps)) {
+    wave.steps = value.steps as NonNullable<WaveSnapshot["steps"]>;
+  }
+  return wave;
 }
 
 function normalizeAgentSnapshots(

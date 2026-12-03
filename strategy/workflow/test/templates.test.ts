@@ -272,6 +272,41 @@ describe("previewWorkflowTemplate", () => {
     ).toThrow(/must be a string, number or boolean/);
   });
 
+  test("previews a non-agent-only round with trusted steps", () => {
+    const template = parseWorkflowTemplate(
+      templateValue({
+        phases: [
+          {
+            id: "inspect",
+            cwd: "/tmp/project",
+            rounds: [
+              {
+                id: "checks",
+                scripts: [{ id: "collect", handler: "builtin.collect" }],
+                gates: [{ id: "ok", gate: "builtin.ok" }],
+              },
+            ],
+          },
+        ],
+      }),
+      "project",
+    ).template;
+
+    const preview = previewWorkflowTemplate(template, { target: "src" });
+    expect(preview.expansion.waves).toEqual([
+      { id: "inspect/checks", agents: [] },
+    ]);
+    expect(preview.phases[0]!.rounds[0]!.steps).toEqual([
+      {
+        key: "inspect/checks/collect",
+        kind: "script",
+        handler: "builtin.collect",
+      },
+      { key: "inspect/checks/ok", kind: "gate", handler: "builtin.ok" },
+    ]);
+    expect(preview.models).toEqual({});
+  });
+
   test("wraps an invalid phase document as a template error", () => {
     const template = parseWorkflowTemplate(
       templateValue({

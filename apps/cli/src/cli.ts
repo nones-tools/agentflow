@@ -66,8 +66,10 @@ import {
   parsedArgsFromCommand,
 } from "./program";
 import {
+  allocateIsolatedService,
   assertApproval,
   assertPositionalCount,
+  createDebugSink,
   drainDaemon,
   isDrainTimeout,
   normalizeRuns as normalizeRunLookups,
@@ -87,6 +89,7 @@ import {
   runScript,
   timeoutError,
   workflowTemplateSources,
+  type DebugSink,
   type RoutedRuntime,
 } from "./routing";
 import { loadScript } from "./script";
@@ -148,6 +151,7 @@ interface CommandContext {
   stderr: Writer;
   compact: boolean;
   quiet: boolean;
+  debug: DebugSink;
 }
 
 interface ConnectedContext {
@@ -175,9 +179,10 @@ export async function runCli(deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? Bun.env;
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
-  const debug = env.AGENTFLOW_DEBUG === "1";
+  const debug =
+    env.AGENTFLOW_DEBUG === "1" || argv.some((token) => token === "--debug");
   const isTTY = deps.isTTY ?? process.stdin.isTTY === true;
-  const io = { cwd, env, stdout, stderr, isTTY, deps };
+  const io = { cwd, env, stdout, stderr, isTTY, deps, debug };
   let exitCode = 0;
 
   const program = buildProgram();
@@ -262,6 +267,8 @@ interface CommandIo {
   stderr: Writer;
   isTTY: boolean;
   deps: CliDeps;
+  /** `--debug` or AGENTFLOW_DEBUG=1, available even when parsing fails. */
+  debug: boolean;
 }
 
 async function executeCommand(
@@ -270,6 +277,11 @@ async function executeCommand(
 ): Promise<number> {
   const { cwd, env, stdout, stderr, isTTY, deps } = io;
   const command = parsed.command;
+  const debug = createDebugSink(
+    stderr,
+    io.debug || parsed.flags.has("debug"),
+    deps.now ?? Date.now,
+  );
   const context: CommandContext = {
     parsed,
     cwd,
@@ -278,7 +290,9 @@ async function executeCommand(
     stderr,
     compact: parsed.flags.has("compact"),
     quiet: parsed.flags.has("quiet"),
+    debug,
   };
+  debug("cli", "command.start", { command });
 
   let configPromise: Promise<LoadedConfig> | undefined;
   const getConfig = (): Promise<LoadedConfig> => {
@@ -337,12 +351,25 @@ async function executeCommand(
     case "serve": {
       const loaded = await getConfig();
       selectedProfile(loaded);
-      const stateDir = resolveStateDir(loaded.config, {
-        cwd,
-        env,
-        flag: option(parsed, "state-dir"),
-      });
-      const socketPath = socketFor(loaded);
+      const isolate = parsed.flags.has("isolate");
+      if (
+        isolate &&
+        (option(parsed, "socket") !== undefined ||
+          option(parsed, "state-dir") !== undefined)
+      ) {
+        throw new UsageError(
+          "--isolate allocates its own state directory and socket; do not combine it with --socket or --state-dir",
+        );
+      }
+      const isolated = isolate ? allocateIsolatedService({ env }) : undefined;
+      const stateDir =
+        isolated?.stateDir ??
+        resolveStateDir(loaded.config, {
+          cwd,
+          env,
+          flag: option(parsed, "state-dir"),
+        });
+      const socketPath = isolated?.socketPath ?? socketFor(loaded);
       const start = deps.startServer ?? startServer;
       const handle = await start({
         config: loaded.config,
@@ -354,6 +381,27 @@ async function executeCommand(
           : {}),
         socketPath,
         stateDir,
+      });
+      // One safe startup record on stdout so a caller can address this daemon
+      // without guessing a shared default path. Diagnostics stay on stderr.
+      writeJson(
+        context.stdout,
+        {
+          pid: process.pid,
+          socketPath: handle.socketPath,
+          stateDir: handle.stateDir,
+          defaultProfile: handle.defaultProfile,
+          profiles: Object.keys(loaded.config.profiles).sort(),
+          isolated: isolate,
+        },
+        context.compact,
+      );
+      context.debug("serve", "ready", {
+        pid: process.pid,
+        socketPath: handle.socketPath,
+        stateDir: handle.stateDir,
+        defaultProfile: handle.defaultProfile,
+        isolated: isolate,
       });
       if (!context.quiet) {
         context.stderr.write(`agentflow: serving on ${handle.socketPath}\n`);
@@ -374,40 +422,122 @@ async function executeCommand(
         throw new UsageError("--name cannot be empty");
       }
       const loader = deps.loadScript ?? loadScript;
-      await withClient(async ({ client, defaultProfile }) => {
-        const { result, provenance } = await runScript({
-          scriptPath,
-          cwd,
-          client,
-          ...(name !== undefined ? { name } : {}),
-          load: loader,
-          flowOptions: {
-            cwd,
-            ...(defaultProfile !== undefined ? { defaultProfile } : {}),
-            ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
-            ...(deps.now !== undefined ? { now: deps.now } : {}),
-            ...(deps.randomUUID !== undefined
-              ? { randomUUID: deps.randomUUID }
-              : {}),
-          },
-        });
-        if (result !== undefined) {
-          writeJson(context.stdout, result, context.compact);
-          return;
-        }
-        // No script result: still report the applied naming/provenance so a
-        // named run is discoverable from the output.
-        if (
-          provenance.defaults instanceof Array &&
-          provenance.defaults.length > 0 &&
-          !context.quiet
-        ) {
-          context.stderr.write(
-            `${stableStringify(provenance, context.compact)}\n`,
-          );
-        }
-      });
-      return 0;
+      let runExitCode = 0;
+      await withClient(
+        async ({ client, loaded, socketPath, defaultProfile }) => {
+          const invocationId =
+            deps.randomUUID !== undefined
+              ? deps.randomUUID()
+              : crypto.randomUUID();
+          const runIds: string[] = [];
+          // The main invocation identity is known before the script runs, so a
+          // debug caller can tail `logs` while work is still starting. It is
+          // diagnostics only: stdout stays reserved for the result.
+          context.debug("run", "invocation.start", { invocationId });
+          const stateDirForInfo = (): string =>
+            resolveStateDir(loaded.config, {
+              cwd,
+              env,
+              flag: option(parsed, "state-dir"),
+            });
+          let outcome: Awaited<ReturnType<typeof runScript>>;
+          try {
+            outcome = await runScript({
+              scriptPath,
+              cwd,
+              client,
+              invocationId,
+              runIds,
+              ...(name !== undefined ? { name } : {}),
+              load: loader,
+              flowOptions: {
+                cwd,
+                ...(defaultProfile !== undefined ? { defaultProfile } : {}),
+                ...(deps.sleep !== undefined ? { sleep: deps.sleep } : {}),
+                ...(deps.now !== undefined ? { now: deps.now } : {}),
+                ...(deps.randomUUID !== undefined
+                  ? { randomUUID: deps.randomUUID }
+                  : {}),
+              },
+            });
+          } catch (error) {
+            // A regular run keeps the uncaught-error contract. Opting into
+            // --service-info asks for one machine record even when the script
+            // started work and then failed.
+            if (!parsed.flags.has("service-info")) throw error;
+            const code = safeErrorCode(error);
+            writeJson(
+              context.stdout,
+              {
+                invocationId,
+                runIds,
+                socketPath,
+                stateDir: stateDirForInfo(),
+                result: null,
+                status: "failed",
+                error: { code, status: "failed" },
+              },
+              context.compact,
+            );
+            context.debug("run", "service-info.error", {
+              invocationId,
+              runIds,
+              code,
+            });
+            runExitCode = exitCodeFor(error);
+            return;
+          }
+          const { result, provenance } = outcome;
+          if (parsed.flags.has("service-info")) {
+            // One envelope, one JSON document: the script result stays intact
+            // (including an array) under `result`.
+            writeJson(
+              context.stdout,
+              {
+                invocationId,
+                runIds,
+                socketPath,
+                stateDir: stateDirForInfo(),
+                result: result === undefined ? null : result,
+              },
+              context.compact,
+            );
+            context.debug("run", "service-info", {
+              invocationId,
+              runIds,
+              socketPath,
+              stateDir: stateDirForInfo(),
+            });
+            return;
+          }
+          if (result !== undefined) {
+            writeJson(context.stdout, result, context.compact);
+            context.debug("run", "complete", {
+              invocationId,
+              runIds,
+              resultType: Array.isArray(result) ? "array" : typeof result,
+            });
+            return;
+          }
+          // No script result: still report the applied naming/provenance so a
+          // named run is discoverable from the output.
+          if (
+            provenance.defaults instanceof Array &&
+            provenance.defaults.length > 0 &&
+            !context.quiet
+          ) {
+            context.stderr.write(
+              `${stableStringify(provenance, context.compact)}\n`,
+            );
+          }
+          context.debug("run", "complete", {
+            invocationId,
+            runIds,
+            resultType: "undefined",
+          });
+        },
+      );
+      return runExitCode;
     }
 
     case "runs": {
@@ -856,11 +986,23 @@ async function executeCommand(
           failed: parsed.flags.has("failed"),
         });
       } else {
-        await readRunLogs({
+        const page = await readRunLogs({
           ...shared,
-          run: requirePositional(parsed, 0, "run ID or name"),
+          run: requirePositional(
+            parsed,
+            0,
+            "run id, invocation id or attempt id",
+          ),
           step: option(parsed, "step"),
           level: option(parsed, "level"),
+        });
+        context.debug("logs", "page", {
+          scope: page.scope,
+          runId: page.runId,
+          runIds: page.runIds,
+          records: page.records.length,
+          hasNext: page.nextCursor !== null,
+          atEnd: page.atEnd,
         });
       }
       return 0;
@@ -1752,6 +1894,18 @@ function updateDependencies(deps: CliDeps, env: Env): UpdateDependencies {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message || error.name : String(error);
+}
+
+/** Bounded, payload-free error code for a machine service record. */
+function safeErrorCode(error: unknown): string {
+  const candidate =
+    error instanceof CliError
+      ? error.code
+      : (error as { code?: unknown } | undefined)?.code;
+  return typeof candidate === "string" &&
+    /^[A-Za-z0-9_.-]{1,64}$/.test(candidate)
+    ? candidate
+    : "RUNTIME";
 }
 
 export type { WaveSpec };

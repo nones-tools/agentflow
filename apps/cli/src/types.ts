@@ -13,6 +13,7 @@ import type {
   AgentStatus,
   ArtifactDeclaration as CoreArtifactDeclaration,
   ArtifactSnapshot,
+  PlanHandlerStep,
   Profile as CoreProfile,
   RunPlan as CoreRunPlan,
   RunRequest as CoreRunRequest,
@@ -30,7 +31,7 @@ export type AgentSpec = CoreAgentSpec;
 /** Canonical per-agent state returned by core. */
 export type AgentSnapshot = CoreAgentSnapshot;
 
-/** Canonical per-wave state returned by core. */
+/** Canonical per-wave state returned by core, including `hole` and `steps`. */
 export type WaveSnapshot = CoreWaveSnapshot;
 
 /** Canonical run profile shared with core. */
@@ -38,6 +39,16 @@ export type Profile = CoreProfile;
 
 /** Canonical wave specification shared with core. */
 export type WaveSpec = CoreWaveSpec;
+
+/**
+ * One append operation: waves plus the trusted non-agent steps that fill them.
+ * Mirrors the core append request without inventing a CLI-only envelope.
+ */
+export interface AppendPlan {
+  waves: WaveSpec[];
+  scripts?: PlanHandlerStep[];
+  gates?: PlanHandlerStep[];
+}
 
 /** Canonical artifact declaration shared with core. */
 export type ArtifactDeclaration = CoreArtifactDeclaration;
@@ -195,7 +206,7 @@ export interface ClientLike {
   runs(): Promise<unknown>;
   status(id: string): Promise<unknown>;
   events?(id: string, options?: EventsOptions): Promise<unknown>;
-  append(id: string, input: { waves: WaveSpec[] }): Promise<unknown>;
+  append(id: string, input: AppendPlan): Promise<unknown>;
   send(id: string, agentId: string, input: SendOptions): Promise<unknown>;
   seal(id: string): Promise<unknown>;
   cancel(id: string): Promise<unknown>;
@@ -252,7 +263,7 @@ export interface FlowFacade {
   ): Promise<RunSnapshot | WaveSnapshot>;
   append(
     runId: string,
-    wavesOrPlan: WaveSpec[] | { waves: WaveSpec[] } | WaveSpec,
+    wavesOrPlan: AppendPlan | WaveSpec[] | WaveSpec,
   ): Promise<RunSnapshot>;
   status(runId: string): Promise<RunSnapshot>;
   send(

@@ -72,6 +72,8 @@ interface WaveRow {
   started_at: number | null;
   finished_at: number | null;
   phase_id: string | null;
+  /** 1 while the wave is a reserved hole (schema v6). */
+  hole: number;
 }
 
 interface AgentRow {
@@ -285,6 +287,7 @@ export interface WaveInsert {
   status: WaveStatus;
   createdAt: number;
   phaseId?: string;
+  hole?: boolean;
 }
 
 export interface AgentInsert {
@@ -355,7 +358,7 @@ export interface QuotaRateLimitResult {
  * Highest schema version this build understands. Bump it and append a step to
  * `MIGRATIONS` for every schema change; never edit a released step in place.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /**
  * Frozen version-0 schema: the exact shape released before `user_version`
@@ -507,6 +510,7 @@ const WAVE_PATCH_KEYS = [
   "started_at",
   "finished_at",
   "phase_id",
+  "hole",
 ] as const;
 const AGENT_PATCH_KEYS = [
   "status",
@@ -754,6 +758,15 @@ const MIGRATIONS: readonly MigrationStep[] = [
       }
     },
   },
+  {
+    version: 6,
+    // Reserved wave positions. A legacy wave has no hole, so every existing
+    // plan keeps its order and behaves exactly as before.
+    up(db) {
+      if (!tableExists(db, "waves")) return;
+      addColumnIfMissing(db, "waves", "hole", "INTEGER NOT NULL DEFAULT 0");
+    },
+  },
 ];
 
 interface VersionRow {
@@ -967,8 +980,8 @@ export class Store {
   insertWave(runId: string, wave: WaveInsert): void {
     this.db
       .query(
-        `INSERT INTO waves (run_id, id, idx, status, created_at, phase_id)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO waves (run_id, id, idx, status, created_at, phase_id, hole)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         runId,
@@ -977,6 +990,7 @@ export class Store {
         wave.status,
         wave.createdAt,
         wave.phaseId ?? null,
+        wave.hole === true ? 1 : 0,
       );
   }
 
@@ -1876,12 +1890,18 @@ export class Store {
     const agents = this.getAgentRows(id);
     const artifacts = this.getArtifactRows(id);
     const agentSnapshots = agents.map(agentRowToSnapshot);
-    const waveSnapshots: WaveSnapshot[] = waves.map((wave) => ({
-      id: wave.id,
-      index: wave.idx,
-      status: wave.status,
-      agents: agentSnapshots.filter((agent) => agent.waveId === wave.id),
-    }));
+    const stepResults = this.getPlanStepRows(id).map(planStepRowToResult);
+    const waveSnapshots: WaveSnapshot[] = waves.map((wave) => {
+      const steps = stepResults.filter((step) => step.waveId === wave.id);
+      return {
+        id: wave.id,
+        index: wave.idx,
+        status: wave.status,
+        agents: agentSnapshots.filter((agent) => agent.waveId === wave.id),
+        ...(wave.hole === 1 ? { hole: true } : {}),
+        ...(steps.length === 0 ? {} : { steps }),
+      };
+    });
     return {
       id: run.id,
       status: run.status,

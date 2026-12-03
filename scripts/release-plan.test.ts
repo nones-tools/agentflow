@@ -161,6 +161,13 @@ test("a push release reads the previous and checked-out commits", async () => {
     expect(increased.npm).toBe("publish");
     expect(increased.github_release).toBe("true");
 
+    await run(directory, ["git", "rm", "strategy/shell/package.json"], true);
+    const withoutShell = await commitAll(directory, "before adding shell");
+    await writeManifests(directory, "0.7.0");
+    const withShell = await commitAll(directory, "add shell workspace");
+    const workspaceOnly = await plan(directory, withoutShell, withShell);
+    expect(workspaceOnly.release).toBe("false");
+
     const docs = await commitAll(directory, "0.7.0");
     const unchanged = await plan(directory, bumped, docs);
     expect(unchanged.release).toBe("false");

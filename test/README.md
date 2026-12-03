@@ -6,11 +6,17 @@ operations. It writes only to freshly created temporary directories plus a
 throw-away Unix socket under `/tmp`, and isolates `HOME`, `XDG_*`, and
 `AGENTFLOW_STATE_DIR` for every child process.
 
-The harness always runs against a deterministic fake CLI. The root
+The harness uses a deterministic fake CLI for its contract fixtures. The root
 `bun run test` runs the whole suite; the optional real-CLI and core suites run
 only when their environment prerequisites are set. From `test/`,
 `bun run test:offline`, `bun run test:cli` and `bun run test:core` select one
 suite. A skipped integration suite is not a passed integration run.
+
+`test/e2e/dynamic-workflow.test.ts` also starts two real source CLI daemons with
+independent temporary state. It runs Bun commands, fills a reserved wave from
+earlier output, reads two simulated Beads boards in parallel, and verifies logs
+by invocation and step attempt. Run it with
+`bun test test/e2e/dynamic-workflow.test.ts`.
 
 ## What is covered offline, with no product build
 

@@ -193,6 +193,43 @@ try {
         }
       }
 
+      if (names.includes("@nones/agentflow-strategy-shell")) {
+        for (const file of ["shell.config.ts", "dynamic-steps.ts"]) {
+          await Bun.write(
+            `${directory}/${file}`,
+            Bun.file(new URL(`../examples/${file}`, import.meta.url)),
+          );
+        }
+        await Bun.write(
+          `${directory}/shell-workflow.ts`,
+          `import { closeClient, connectClient, createFlow } from "@nones/agentflow";
+import { startServer } from "@nones/agentflow/server";
+import dynamicSteps from "./dynamic-steps";
+import config from "./shell.config";
+
+const cwd = import.meta.dir;
+const server = await startServer({ config, cwd, stateDir: cwd + "/state" });
+try {
+  const client = await connectClient({ socketPath: server.socketPath });
+  try {
+    const result = await dynamicSteps(createFlow(client, { cwd }));
+    if (result.version !== Bun.version) throw new Error("Unexpected shell step output");
+  } finally {
+    await closeClient(client);
+  }
+} finally {
+  await server.close();
+}
+`,
+        );
+        await bun(
+          ["--no-env-file", "shell-workflow.ts"],
+          directory,
+          env,
+          AbortSignal.timeout(30_000),
+        );
+      }
+
       const cli = artifacts.get(cliPackage);
       if (names.includes(cliPackage) && cli) {
         const dependencies = Object.keys(

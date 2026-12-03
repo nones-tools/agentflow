@@ -588,7 +588,9 @@ function demoActivity(now: number): Map<string, LogsPage> {
   const page: LogsPage = {
     snapshotVersion: 1,
     readOnly: true,
+    scope: "run",
     runId: "run_demo_checkout",
+    runIds: ["run_demo_checkout"],
     limit: 100,
     truncated: false,
     nextCursor: null,
