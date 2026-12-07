@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Local multi-agent control plane CLI",
   "type": "module",
   "bin": {

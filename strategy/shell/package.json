@@ -1,6 +1,6 @@
 {
   "name": "@nones/agentflow-strategy-shell",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Trusted local shell steps for AgentFlow",
   "type": "module",
   "main": "./src/index.ts",
