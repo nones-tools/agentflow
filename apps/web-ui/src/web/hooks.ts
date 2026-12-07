@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJson, errorMessage, isAbortError } from "./api";
+import { getJson, errorMessage, errorStatus, isAbortError } from "./api";
 import type { Page } from "./model";
 
 export interface ResourceState<T> {
   data: T | null;
   error: string | null;
+  errorStatus: number | null;
   loading: boolean;
   refreshing: boolean;
   at: number | null;
@@ -15,6 +16,7 @@ interface InternalResource<T> {
   key: string | null;
   data: T | null;
   error: string | null;
+  errorStatus: number | null;
   loading: boolean;
   refreshing: boolean;
   at: number | null;
@@ -32,6 +34,7 @@ export function useResource<T>(
     key: null,
     data: null,
     error: null,
+    errorStatus: null,
     loading: path !== null,
     refreshing: false,
     at: null,
@@ -43,6 +46,7 @@ export function useResource<T>(
         key: null,
         data: null,
         error: null,
+        errorStatus: null,
         loading: false,
         refreshing: false,
         at: null,
@@ -53,11 +57,12 @@ export function useResource<T>(
     const controller = new AbortController();
     setState((previous) =>
       previous.key === path
-        ? { ...previous, refreshing: true, error: null }
+        ? { ...previous, refreshing: true, error: null, errorStatus: null }
         : {
             key: path,
             data: null,
             error: null,
+            errorStatus: null,
             loading: true,
             refreshing: false,
             at: null,
@@ -70,6 +75,7 @@ export function useResource<T>(
           key: path,
           data: parseRef.current(payload),
           error: null,
+          errorStatus: null,
           loading: false,
           refreshing: false,
           at: Date.now(),
@@ -81,6 +87,7 @@ export function useResource<T>(
           ...previous,
           key: path,
           error: errorMessage(error),
+          errorStatus: errorStatus(error) ?? null,
           loading: false,
           refreshing: false,
         }));
@@ -97,6 +104,7 @@ export function useResource<T>(
   return {
     data: active ? state.data : null,
     error: active ? state.error : null,
+    errorStatus: active ? state.errorStatus : null,
     loading: active ? state.loading : path !== null,
     refreshing: active ? state.refreshing : false,
     at: active ? state.at : null,

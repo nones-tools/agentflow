@@ -204,6 +204,7 @@ Endpoints:
   GET /api/health
   GET /api/bootstrap
   GET /api/runs
+  GET /api/runs?status=running
   GET /api/runs/:runId
   GET /api/runs/:runId/activity?after=&limit=
   GET /api/runs/:runId/tasks?agent=&limit=

@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { AgentFlowError, createClient } from "@nones/agentflow-core";
+import type { RunStatus } from "@nones/agentflow-core";
 import { resolvePresentationMap } from "./presentation";
 import {
   listRuns,
@@ -34,6 +35,14 @@ export interface WebUiApiOptions {
 
 const CACHE_MS = 2_000;
 const DAEMON_PROBE_MS = 500;
+const RUN_STATUSES = new Set([
+  "idle",
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "cancelled",
+] as const);
 
 /**
  * One dispatcher for the fixed read-only JSON API and the browser assets.
@@ -150,13 +159,20 @@ export class WebUiApi {
     const runRef = segments[2] === undefined ? undefined : decode(segments[2]);
     if (runRef === undefined) {
       if (segments.length !== 2) throw new QueryError("unknown route");
-      if (this.demo !== undefined) return ok(this.demo.runs);
-      if (!(await this.persistencePresent())) return ok([]);
+      const status = runStatusFilter(url);
       const limit = boundedQuery(url, "limit", 100, 1, 200);
+      if (this.demo !== undefined) {
+        const runs =
+          status === undefined
+            ? this.demo.runs
+            : this.demo.runs.filter((run) => run.status === status);
+        return ok(runs.slice(0, limit));
+      }
+      if (!(await this.persistencePresent())) return ok([]);
       const result = await listRuns(
         this.runtime.databasePath as string,
         this.runtime.projectDir,
-        { limit },
+        { limit, ...(status === undefined ? {} : { status }) },
       );
       return ok(result.runs);
     }
@@ -474,6 +490,28 @@ function decode(value: string): string {
 function optionalString(value: string | null, max: number): string | undefined {
   if (value === null || value === "") return undefined;
   return value.length > max ? value.slice(0, max) : value;
+}
+
+/**
+ * Additive bounded run-list filter used to find current executions without
+ * changing the default `/api/runs` creation-order contract. `active=running`
+ * is accepted as a convenient alias for `status=running`.
+ */
+function runStatusFilter(url: URL): RunStatus | undefined {
+  const raw = url.searchParams.get("status");
+  if (raw !== null && raw !== "") {
+    if (!RUN_STATUSES.has(raw as RunStatus)) {
+      throw new QueryError(
+        "status must be idle, running, paused, completed, failed or cancelled",
+      );
+    }
+    return raw as RunStatus;
+  }
+  const active = url.searchParams.get("active");
+  if (active === null || active === "") return undefined;
+  if (active === "running" || active === "1" || active === "true")
+    return "running";
+  throw new QueryError("active only accepts running");
 }
 
 function emptyActivity(runId: string, limit: number) {

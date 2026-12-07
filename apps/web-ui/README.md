@@ -2,10 +2,10 @@
 
 ![AgentFlow UI by Nones Tools](https://raw.githubusercontent.com/nones-tools/agentflow/main/assets/brand/banner-agentflow.png)
 
-A local, read-only browser console for AgentFlow. It reuses the project's
-trusted AgentFlow configuration, persisted SQLite runs, provider history and
-the local Beads board. Install it separately from the workflow daemon; CLI and
-Core do not depend on it.
+A local, read-only, workflow-first browser console for AgentFlow. It reuses the
+project's trusted AgentFlow configuration, persisted SQLite runs, provider
+history and the local Beads board. Install it separately from the workflow
+daemon; CLI and Core do not depend on it.
 
 Bun 1.4.5 or newer is required. The package ships TypeScript and browser
 sources and Bun builds the browser entry at startup.
@@ -37,6 +37,7 @@ Useful endpoints:
 GET /api/health
 GET /api/bootstrap
 GET /api/runs
+GET /api/runs?status=running&limit=<n>
 GET /api/runs/:runId
 GET /api/runs/:runId/activity?after=<cursor>&limit=<n>
 GET /api/runs/:runId/tasks?agent=<agentId>&limit=<n>
@@ -55,8 +56,26 @@ Every JSON response uses one envelope:
 `GET /api/bootstrap` returns
 `{ project, presentation, modules, demo }`. `GET /api/runs` returns a bounded
 array of summaries including `id`, `name`, `status`, `strategy`, `adapter`,
-`createdAt` and `updatedAt`. Run detail is a normalized persisted record with
+`createdAt` and `updatedAt`, newest by creation. Add `?status=running` (or
+`?active=running`) to apply one project-scoped status filter before the limit;
+this finds a running run that is older than the newest 100 history rows without
+changing the default contract. Run detail is a normalized persisted record with
 redacted configuration, waves, agents, artifacts and persisted nested goals.
+
+Operational scope is exact: use the canonical project directory and the same
+state directory and socket as the daemon that ran the workflow. The socket only
+probes daemon liveness; runs come from the read-only state database. A different
+project or state directory reports an honest empty or not-found state instead of
+borrowing another workspace's runs.
+
+The browser screen is workflow-first: a run header, a connected phase timeline
+with readable status and progress, compact step rows, and artifacts beside the
+timeline. The inspector starts closed and opens on a step with the conversation
+first. Technical sections, tasks and configured modules stay behind Details.
+Running work is preferred on a clean URL, while explicit deep links and user
+selections are never silently replaced. The screen bundles Montserrat locally
+under `src/web/fonts` (SIL Open Font License; see
+[fonts/README.md](src/web/fonts/README.md)) and makes no external asset request.
 
 `GET /api/runs/:runId/tasks` uses the CLI's read-only `board linked` projection
 after the server has resolved the run inside the fixed project scope and (when

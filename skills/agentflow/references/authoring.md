@@ -205,11 +205,16 @@ goals around an OpenCode worker wave with per-agent goals.
 Install `@nones/agentflow-ui` separately. Use the same trusted project config
 and daemon for the CLI and the web console. In `presentationConfiguration`,
 use strategy IDs as keys. Change the title, layout or sections to fit a
-workflow. Presentation metadata only affects the display.
+workflow. Presentation metadata only affects the display. The console opens on
+running work; configured timeline and artifact sections lead the workflow
+surface, and remaining sections keep their order behind an on-demand Details
+control. An explicit `sections: []` leaves the workflow surface intentionally
+minimal. Empty optional integrations are hidden, and read-only runs never gain
+fake stop or resume controls.
 
 Import trusted Web UI modules in executable configuration and register them
-under `ui.modules`. Use task and agent panels to inspect the Beads board,
-visible messages and safe tool activity.
+under `ui.modules`. Use the Details tab and step inspector to inspect the Beads
+board, visible messages and safe tool activity.
 
 Use the optional `@nones/agentflow-ui/orca` module to open the console in an Orca
 workspace tab. For DeepSeek Harness, mount `@nones/agentflow-ui/deepseek-harness/plugin`

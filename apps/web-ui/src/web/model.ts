@@ -292,7 +292,13 @@ export interface QueryState {
   filter?: string;
   tab?: string;
   task?: string;
+  mode?: RunListMode;
 }
+
+export type RunListMode = "running" | "all";
+
+/** Explicit URL/user choices are never replaced by an automatic refresh. */
+export type RunSelectionSource = "explicit" | "user" | "auto";
 
 export const RUN_FILTERS = [
   "all",
@@ -493,10 +499,150 @@ export function matchesFilter(status: RunStatus, filter: RunFilter): boolean {
   }
 }
 
+/**
+ * Running work always comes first, then newest activity. The bounded running
+ * query can find a run that is older than the newest history page.
+ */
+export function combineRunLists(
+  running: readonly RunSummary[],
+  all: readonly RunSummary[],
+): RunSummary[] {
+  const byId = new Map<string, RunSummary>();
+  for (const run of all) byId.set(run.id, run);
+  for (const run of running) byId.set(run.id, run);
+  return [...byId.values()].sort((a, b) => {
+    const aRunning = a.status === "running" ? 0 : 1;
+    const bRunning = b.status === "running" ? 0 : 1;
+    if (aRunning !== bRunning) return aRunning - bRunning;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+export interface RunSelectionDecision {
+  keep: boolean;
+  id: string | null;
+}
+
+/**
+ * Only implicit selections may move. A clean URL prefers running work; when
+ * an older idle run was only auto-selected, a newly visible running run wins.
+ * Explicit deep links and user clicks are never silently replaced.
+ */
+export function nextRunSelection(input: {
+  source: RunSelectionSource | null;
+  mode: RunListMode;
+  currentId: string | null;
+  running: readonly RunSummary[];
+  all: readonly RunSummary[];
+}): RunSelectionDecision {
+  if (input.source === "explicit" || input.source === "user") {
+    return { keep: true, id: input.currentId };
+  }
+  if (input.running.length > 0) {
+    if (
+      input.currentId !== null &&
+      input.running.some((run) => run.id === input.currentId)
+    ) {
+      return { keep: true, id: input.currentId };
+    }
+    return { keep: false, id: input.running[0]?.id ?? null };
+  }
+  if (input.mode === "running") return { keep: false, id: null };
+  const combined = combineRunLists(input.running, input.all);
+  if (
+    input.currentId !== null &&
+    combined.some((run) => run.id === input.currentId)
+  )
+    return { keep: true, id: input.currentId };
+  return { keep: false, id: combined[0]?.id ?? null };
+}
+
+/** Prefer a live or failing step when the inspector is opened implicitly. */
+export function preferredAgentId(
+  agents: readonly Agent[],
+  explicitId: string | null = null,
+): string | null {
+  if (explicitId !== null && agents.some((agent) => agent.id === explicitId))
+    return explicitId;
+  const preferred =
+    agents.find((agent) => agent.status === "running") ??
+    agents.find((agent) => agent.status === "failed") ??
+    agents.find((agent) => agent.status === "blocked") ??
+    agents[0];
+  return preferred?.id ?? null;
+}
+
+export function runStepProgress(agents: readonly Agent[]): {
+  total: number;
+  done: number;
+  running: number;
+  failed: number;
+} {
+  const counts = { total: agents.length, done: 0, running: 0, failed: 0 };
+  for (const agent of agents) {
+    if (agent.status === "running") counts.running += 1;
+    if (agent.status === "failed") counts.failed += 1;
+    if (
+      agent.status === "succeeded" ||
+      agent.status === "skipped" ||
+      agent.status === "cancelled"
+    ) {
+      counts.done += 1;
+    }
+  }
+  return counts;
+}
+
+const AGENT_PRIORITY: Record<string, number> = {
+  running: 0,
+  failed: 1,
+  blocked: 2,
+  paused: 3,
+  interrupted: 3,
+  pending: 4,
+  succeeded: 5,
+  skipped: 6,
+  cancelled: 6,
+};
+
+/**
+ * Large waves show a first handful, but never hide the current or failing
+ * work behind completed rows. The caller renders a real "N more" control.
+ */
+export function prioritizeAgents(
+  agents: readonly Agent[],
+  limit = 4,
+): { ordered: Agent[]; visible: Agent[]; hidden: number } {
+  const ordered = agents
+    .map((agent, index) => ({
+      agent,
+      index,
+      rank: AGENT_PRIORITY[agent.status] ?? 5,
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.agent);
+  return {
+    ordered,
+    visible: ordered.slice(0, Math.max(0, limit)),
+    hidden: Math.max(0, ordered.length - limit),
+  };
+}
+
+/** Empty objects, arrays and blank strings are not useful disclosures. */
+export function hasMeaningfulValue(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.trim() !== "";
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object")
+    return Object.keys(value as Record<string, unknown>).length > 0;
+  return true;
+}
+
 export function normalizeQuery(search: string): QueryState {
   const params = new URLSearchParams(search);
   const view = params.get("view");
   const filter = params.get("filter");
+  const mode = params.get("mode") ?? params.get("status");
   return {
     run: params.get("run") ?? undefined,
     agent: params.get("agent") ?? undefined,
@@ -513,7 +659,33 @@ export function normalizeQuery(search: string): QueryState {
         : undefined,
     tab: params.get("tab") ?? undefined,
     task: params.get("task") ?? undefined,
+    mode: mode === "all" || mode === "running" ? mode : undefined,
   };
+}
+
+export type InspectorTab = "conversation" | "activity" | "details";
+
+export function normalizeInspectorTab(value: string | undefined): InspectorTab {
+  if (value === "activity") return "activity";
+  if (
+    value === "details" ||
+    value === "config" ||
+    value === "tasks" ||
+    value === "diagnostics"
+  ) {
+    return "details";
+  }
+  return "conversation";
+}
+
+/** A task deep link opens Details unless an explicit tab route wins. */
+export function inspectorTabForQuery(query: {
+  tab?: string;
+  task?: string;
+}): InspectorTab {
+  if (query.tab !== undefined) return normalizeInspectorTab(query.tab);
+  if (query.task !== undefined) return "details";
+  return "conversation";
 }
 
 function projectName(dir: string | undefined): string | undefined {

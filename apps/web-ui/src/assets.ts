@@ -1,3 +1,4 @@
+import { lstatSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ConfigError } from "@nones/agentflow";
@@ -47,6 +48,9 @@ export class AssetSource {
       target: "browser",
       sourcemap: "none",
       minify: true,
+      // Fonts are served from the fixed /assets/fonts allowlist instead of
+      // being inlined as data URLs, which the console CSP would reject.
+      external: ["*.woff2"],
       define: { "process.env.NODE_ENV": '"production"' },
     });
     if (!result.success) {
@@ -108,7 +112,35 @@ export class AssetSource {
       new TextDecoder().decode(htmlOutput.bytes),
       mapped,
     );
+    await this.collectFonts();
     this.prepared = true;
+  }
+
+  /**
+   * Bun.build leaves `url()` font references untouched, so the two packaged
+   * Montserrat subsets are added to the same in-memory allowlist under
+   * `/assets/fonts/`. The CSS uses a relative `./fonts/...` URL, which resolves
+   * there from the hashed stylesheet. The paths are fixed package assets, not a
+   * directory scan, and symlinks are refused.
+   */
+  private async collectFonts(): Promise<void> {
+    const directory = join(this.root, "fonts");
+    const names = ["Montserrat-latin.woff2", "Montserrat-cyrillic.woff2"];
+    for (const name of names) {
+      const path = join(directory, name);
+      try {
+        const entry = lstatSync(path);
+        if (entry.isSymbolicLink() || !statSync(path).isFile()) continue;
+      } catch {
+        continue;
+      }
+      const file = Bun.file(path);
+      if (!(await file.exists())) continue;
+      this.files.set(`assets/fonts/${name}`, {
+        bytes: new Uint8Array(await file.arrayBuffer()),
+        contentType: contentTypeFor(name),
+      });
+    }
   }
 
   get hasIndex(): boolean {

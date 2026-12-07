@@ -24,6 +24,8 @@ let root: string;
 let prepared: PreparedWebUi;
 let demo: PreparedWebUi;
 let boardDown: PreparedWebUi;
+let capUi: PreparedWebUi;
+let realUi: PreparedWebUi;
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), "agentflow-ui-api-"));
@@ -114,6 +116,30 @@ beforeAll(async () => {
     loadBoard: async () => {
       throw new Error("board package is not installed");
     },
+  });
+
+  const capProject = join(root, "cap-project");
+  const capState = join(root, "cap-state");
+  mkdirSync(capProject, { recursive: true });
+  mkdirSync(capState, { recursive: true });
+  seedCappedRuns(join(capState, "state.db"), capProject);
+  const capConfig = { ...config, stateDir: capState };
+  capUi = await createWebUi({
+    projectDir: capProject,
+    port: PORT,
+    webRoot,
+    now: () => 1_000_000,
+    loadConfig: async () => ({ config: capConfig }),
+    probeDaemon: async () => false,
+    loadBoard: async () => fakeBoard(capProject),
+  });
+
+  // Build the real browser entry once so bundled font assets are exercised.
+  realUi = await createWebUi({
+    projectDir: project,
+    demo: true,
+    port: PORT,
+    now: () => 1_000_000,
   });
 });
 
@@ -207,6 +233,47 @@ describe("bootstrap and runs", () => {
     const { response, body } = await get("/api/runs/run-other");
     expect(response.status).toBe(404);
     expect(body.ok).toBe(false);
+  });
+
+  test("status filter finds running work behind more than 100 newer runs", async () => {
+    const history = await get("/api/runs", capUi);
+    expect(history.body.ok).toBe(true);
+    expect(history.body.data).toHaveLength(100);
+    expect(history.body.data[0].id).toBe("cap-history-149");
+    expect(
+      history.body.data.some((run: { id: string }) => run.id === "cap-running"),
+    ).toBe(false);
+
+    const running = await get("/api/runs?status=running&limit=100", capUi);
+    expect(running.body.ok).toBe(true);
+    expect(running.body.data.map((run: { id: string }) => run.id)).toEqual([
+      "cap-running",
+    ]);
+    expect(running.body.data[0]).toMatchObject({
+      id: "cap-running",
+      status: "running",
+      project: { dir: join(root, "cap-project") },
+    });
+
+    const alias = await get("/api/runs?active=running", capUi);
+    expect(alias.body.data.map((run: { id: string }) => run.id)).toEqual([
+      "cap-running",
+    ]);
+
+    const invalid = await get("/api/runs?status=unknown", capUi);
+    expect(invalid.response.status).toBe(400);
+    expect(invalid.body.ok).toBe(false);
+  });
+
+  test("demo run list also honours the additive status filter", async () => {
+    const running = await get("/api/runs?status=running", demo);
+    expect(running.body.ok).toBe(true);
+    expect(running.body.data.length).toBeGreaterThan(0);
+    expect(
+      running.body.data.every(
+        (run: { status: string }) => run.status === "running",
+      ),
+    ).toBe(true);
   });
 
   test("unknown routes use the error envelope", async () => {
@@ -391,6 +458,41 @@ describe("health, demo and browser assets", () => {
     const css = await get(style as string);
     expect(css.response.headers.get("content-type")).toContain("css");
     expect(css.text).toContain("#root");
+  });
+
+  test("serves bundled Montserrat subsets locally with woff2 MIME", async () => {
+    const index = await get("/", realUi);
+    expect(index.response.status).toBe(200);
+    const style = index.text.match(/href="([^"]+\.css)"/)?.[1];
+    expect(style).toBeString();
+    expect(style as string).toStartWith("/assets/");
+
+    const css = await get(style as string, realUi);
+    expect(css.response.headers.get("content-type")).toContain("css");
+    expect(css.text).toContain("./fonts/Montserrat-latin.woff2");
+    expect(css.text).toContain("./fonts/Montserrat-cyrillic.woff2");
+    expect(css.text).toContain("unicode-range");
+    expect(css.text).not.toContain("fonts.googleapis.com");
+    expect(css.text).not.toContain("https://");
+    expect(css.text).not.toContain("data:font/woff2");
+
+    const request = new Request(`${BASE}/assets/fonts/Montserrat-latin.woff2`, {
+      headers: { host: `127.0.0.1:${PORT}` },
+    });
+    const response = await realUi.api.handle(request, BASE, PORT);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("font/woff2");
+    expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+
+    const cyrillic = await realUi.api.handle(
+      new Request(`${BASE}/assets/fonts/Montserrat-cyrillic.woff2`, {
+        headers: { host: `127.0.0.1:${PORT}` },
+      }),
+      BASE,
+      PORT,
+    );
+    expect(cyrillic.status).toBe(200);
+    expect(cyrillic.headers.get("content-type")).toBe("font/woff2");
   });
 });
 
@@ -624,6 +726,70 @@ function seed(databasePath: string, project: string): void {
       7,
       "complete",
       1_600,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function seedCappedRuns(databasePath: string, project: string): void {
+  const store = new Store(databasePath);
+  store.close();
+  chmodSync(databasePath, 0o600);
+  const db = new Database(databasePath);
+  try {
+    for (let index = 0; index < 150; index += 1) {
+      db.run(
+        `INSERT INTO runs
+          (id, name, project_id, project_dir, strategy, request_json, adapter,
+           sealed, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `cap-history-${index}`,
+        `History ${index}`,
+        project,
+        project,
+        "workflow",
+        "{}",
+        "opencode",
+        1,
+        "completed",
+        2_000 + index,
+        2_000 + index,
+      );
+    }
+    db.run(
+      `INSERT INTO runs
+        (id, name, project_id, project_dir, strategy, request_json, adapter,
+         sealed, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "cap-running",
+      "Still running",
+      project,
+      project,
+      "workflow",
+      "{}",
+      "opencode",
+      0,
+      "running",
+      1_000,
+      1_500,
+    );
+    db.run(
+      `INSERT INTO runs
+        (id, name, project_id, project_dir, strategy, request_json, adapter,
+         sealed, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "cap-other-running",
+      "Other project running",
+      join(project, "..", "other-project"),
+      join(project, "..", "other-project"),
+      "workflow",
+      "{}",
+      "opencode",
+      0,
+      "running",
+      900,
+      950,
     );
   } finally {
     db.close();

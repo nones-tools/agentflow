@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import {
+  firstLine,
   goalFromAgent,
+  hasMeaningfulValue,
   normalizeModulePayload,
+  prioritizeAgents,
+  runStepProgress,
   type ActivityEvent,
   type Agent,
   type Artifact,
@@ -19,6 +23,7 @@ import {
   absoluteTime,
   clockTime,
   count,
+  humanizeIdentifier,
   percent,
   relativeTime,
   shortId,
@@ -34,6 +39,7 @@ import {
   StatusDot,
   StatusPill,
   Tag,
+  agentStatusLabel,
 } from "./ui";
 
 export interface PagedView<T> {
@@ -69,60 +75,65 @@ export function OverviewSection({ run, now }: { run: RunDetail; now: number }) {
         <KeyValue label="Adapter" mono>
           {run.config.adapter || run.adapter}
         </KeyValue>
-        <KeyValue label="Profile" mono>
-          {run.config.profileId ?? "—"}
-        </KeyValue>
-        <KeyValue label="Model" mono>
-          {run.config.model ?? "—"}
-        </KeyValue>
-        <KeyValue label="Project" mono>
-          {run.project?.name ?? run.project?.id ?? run.project?.dir ?? "—"}
-        </KeyValue>
+        {run.config.profileId ? (
+          <KeyValue label="Profile" mono>
+            {run.config.profileId}
+          </KeyValue>
+        ) : null}
+        {run.config.model ? (
+          <KeyValue label="Model" mono>
+            {run.config.model}
+          </KeyValue>
+        ) : null}
+        {run.project?.name || run.project?.id || run.project?.dir ? (
+          <KeyValue label="Project" mono>
+            {run.project?.name ?? run.project?.id ?? run.project?.dir}
+          </KeyValue>
+        ) : null}
         <KeyValue label="Created" title={absoluteTime(run.createdAt)}>
           {relativeTime(run.createdAt, now)}
         </KeyValue>
         <KeyValue label="Updated" title={absoluteTime(run.updatedAt)}>
           {relativeTime(run.updatedAt, now)}
         </KeyValue>
-        <KeyValue label="Revision" mono>
-          {run.revision ?? "—"}
-        </KeyValue>
-        <KeyValue label="Concurrency" mono>
-          {run.config.maxConcurrent === undefined
-            ? "—"
-            : `${run.activeTurns ?? 0} / ${run.config.maxConcurrent}`}
-        </KeyValue>
+        {run.revision !== undefined ? (
+          <KeyValue label="Revision" mono>
+            {run.revision}
+          </KeyValue>
+        ) : null}
+        {run.config.maxConcurrent !== undefined ? (
+          <KeyValue label="Concurrency" mono>
+            {`${run.activeTurns ?? 0} / ${run.config.maxConcurrent}`}
+          </KeyValue>
+        ) : null}
       </dl>
       <div className="distribution">
         <div className="distribution-head">
           <span>Agent state</span>
           <span className="mono">{count(total, "step")}</span>
         </div>
-        <div className="distribution-bar" aria-hidden="true">
-          {distribution.length === 0 ? (
-            <span className="distribution-empty" />
-          ) : (
-            distribution.map(([status, n]) => (
-              <span
-                key={status}
-                className={`distribution-segment tone-${statusToneSafe(status)}`}
-                style={{ width: `${percent(n, total)}%` }}
-              />
-            ))
-          )}
-        </div>
-        <ul className="distribution-legend">
-          {distribution.map(([status, n]) => (
-            <li key={status}>
-              <StatusDot status={status} />
-              <span>{titleCase(status)}</span>
-              <span className="mono">{n}</span>
-            </li>
-          ))}
-          {distribution.length === 0 ? (
-            <li className="muted">No steps</li>
-          ) : null}
-        </ul>
+        {total > 0 ? (
+          <>
+            <div className="distribution-bar" aria-hidden="true">
+              {distribution.map(([status, n]) => (
+                <span
+                  key={status}
+                  className={`distribution-segment tone-${statusToneSafe(status)}`}
+                  style={{ width: `${percent(n, total)}%` }}
+                />
+              ))}
+            </div>
+            <ul className="distribution-legend">
+              {distribution.map(([status, n]) => (
+                <li key={status}>
+                  <StatusDot status={status} />
+                  <span>{titleCase(status)}</span>
+                  <span className="mono">{n}</span>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
       </div>
     </div>
   );
@@ -152,13 +163,13 @@ export function TimelineSection({
     return (
       <StateBlock
         kind="empty"
-        title="No waves recorded"
-        detail="This run has no persisted wave structure."
+        title="No workflow steps recorded"
+        detail="This run has no persisted wave structure yet."
       />
     );
   }
   return (
-    <div className="timeline">
+    <div className="timeline workflow-timeline">
       {run.waves.map((wave, index) => (
         <WaveRow
           key={`${wave.waveId}-${index}`}
@@ -172,6 +183,22 @@ export function TimelineSection({
   );
 }
 
+function waveLabel(wave: Wave, index: number): string {
+  const raw = wave.phaseId ?? wave.waveId;
+  if (raw === "" || (raw === wave.waveId && /^wave-\d+$/.test(raw))) {
+    return `Wave ${index + 1}`;
+  }
+  return humanizeIdentifier(raw);
+}
+
+function agentLabel(agent: Agent): string {
+  return humanizeIdentifier(agent.id);
+}
+
+function sameLabel(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
 function WaveRow({
   wave,
   index,
@@ -183,15 +210,90 @@ function WaveRow({
   selectedAgentId: string | null;
   onSelectAgent: (id: string) => void;
 }) {
-  const [open, setOpen] = useState(
-    () => index === 0 || wave.status === "running" || wave.status === "paused",
-  );
-  const done =
-    wave.counts?.completed ??
-    wave.agents.filter((agent) => agent.status === "succeeded").length;
-  const total = wave.counts?.total ?? wave.agents.length;
-  const current = wave.counts?.current ?? 0;
+  const active =
+    wave.status === "running" ||
+    wave.status === "failed" ||
+    wave.status === "blocked" ||
+    wave.status === "paused";
+  const [open, setOpen] = useState(active || index === 0);
+  const [showAll, setShowAll] = useState(false);
   const panelId = `wave-${index}-${wave.waveId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+
+  useEffect(() => {
+    if (
+      wave.status === "running" ||
+      wave.status === "failed" ||
+      wave.status === "blocked"
+    ) {
+      setOpen(true);
+    }
+  }, [wave.status]);
+
+  const agents = wave.agents;
+  const label = waveLabel(wave, index);
+  const progress = runStepProgress(agents);
+  const single = agents.length === 1 ? agents[0] : null;
+
+  if (agents.length === 0) {
+    return (
+      <div className="wave is-empty">
+        <span className="wave-node" aria-hidden="true">
+          <span className="wave-node-core tone-idle" />
+        </span>
+        <div className="wave-static">
+          <span className="wave-title">{label}</span>
+          <span className="wave-status">Not started</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (single) {
+    const one = single;
+    const oneLabel = agentLabel(one);
+    const reason = one.reason ?? one.blocker;
+    return (
+      <div
+        className={`wave is-single${one.id === selectedAgentId ? " is-selected" : ""}`}
+      >
+        <span className="wave-node" aria-hidden="true">
+          <span
+            className={`wave-node-core tone-${statusToneSafe(one.status)}`}
+          />
+        </span>
+        <button
+          type="button"
+          className="wave-single"
+          onClick={() => onSelectAgent(one.id)}
+          aria-label={`Open ${oneLabel} output`}
+        >
+          <span className="wave-single-main">
+            <span className="wave-title">
+              {sameLabel(label, oneLabel) ? oneLabel : label}
+            </span>
+            {sameLabel(label, oneLabel) ? null : (
+              <span className="wave-sub">{oneLabel}</span>
+            )}
+            {reason ? (
+              <span className="wave-reason">{firstLine(reason, 120)}</span>
+            ) : null}
+          </span>
+          <span className={`wave-status tone-${statusToneSafe(one.status)}`}>
+            {agentStatusLabel(one.status)}
+          </span>
+          <span className="wave-progress mono">
+            {one.turns > 0 ? count(one.turns, "turn") : ""}
+          </span>
+          <span className="wave-open" aria-hidden="true">
+            <Icon name="chevron" size={13} />
+          </span>
+        </button>
+      </div>
+    );
+  }
+
+  const prioritized = prioritizeAgents(agents, 4);
+  const visible = showAll ? prioritized.ordered : prioritized.visible;
   return (
     <div className={`wave${open ? " is-open" : ""}`}>
       <span className="wave-node" aria-hidden="true">
@@ -206,20 +308,16 @@ function WaveRow({
         aria-controls={panelId}
         onClick={() => setOpen((value) => !value)}
       >
-        <span className="wave-index mono">
-          {String(index + 1).padStart(2, "0")}
+        <span className="wave-title" title={wave.phaseId ?? wave.waveId}>
+          {label}
         </span>
-        <span className="wave-title mono" title={wave.phaseId ?? wave.waveId}>
-          {wave.phaseId ?? wave.waveId}
+        <span className={`wave-status tone-${statusToneSafe(wave.status)}`}>
+          {wave.status === "pending"
+            ? "Waiting"
+            : titleCase(wave.status === "completed" ? "complete" : wave.status)}
         </span>
-        <StatusPill status={wave.status} />
-        <span className="wave-count mono">
-          {done}/{total}
-          {current > 0 ? (
-            <span className="wave-current" title={`${current} blocking`}>
-              {current}
-            </span>
-          ) : null}
+        <span className="wave-progress mono">
+          {progress.done} of {progress.total}
         </span>
         <span className={`wave-chevron${open ? " is-open" : ""}`}>
           <Icon name="chevron" size={14} />
@@ -227,18 +325,24 @@ function WaveRow({
       </button>
       {open ? (
         <div className="wave-body" id={panelId}>
-          {wave.agents.length === 0 ? (
-            <p className="muted small pad-left">No steps in this phase.</p>
-          ) : (
-            wave.agents.map((agent) => (
-              <AgentRow
-                key={agent.id}
-                agent={agent}
-                selected={agent.id === selectedAgentId}
-                onSelect={onSelectAgent}
-              />
-            ))
-          )}
+          {visible.map((agent) => (
+            <AgentRow
+              key={agent.id}
+              agent={agent}
+              selected={agent.id === selectedAgentId}
+              onSelect={onSelectAgent}
+            />
+          ))}
+          {prioritized.hidden > 0 ? (
+            <button
+              type="button"
+              className="wave-more"
+              aria-expanded={showAll}
+              onClick={() => setShowAll((value) => !value)}
+            >
+              {showAll ? "Show fewer" : `Show ${prioritized.hidden} more`}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -254,29 +358,38 @@ export function AgentRow({
   selected: boolean;
   onSelect: (id: string) => void;
 }) {
+  const reason = agent.reason ?? agent.blocker;
+  const meta = [
+    agent.kind === "agent" ? undefined : humanizeIdentifier(agent.kind),
+    agent.turns > 0 ? count(agent.turns, "turn") : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <button
       type="button"
-      className={`agent-row${selected ? " is-selected" : ""}`}
+      className={`agent-pill${selected ? " is-selected" : ""}`}
       aria-pressed={selected}
-      title={agent.reason ?? agent.blocker}
       onClick={() => onSelect(agent.id)}
+      title={`Open ${agentLabel(agent)} output`}
     >
       <StatusDot status={agent.status} pulse={agent.status === "running"} />
-      <span className="agent-row-id mono">{agent.id}</span>
-      <span className="agent-row-meta">
-        {agent.kind !== "agent" ? (
-          <>
-            <span className="agent-kind">{agent.kind}</span>
-            <span className="sep">·</span>
-          </>
+      <span className="agent-pill-main">
+        <span className="agent-pill-top">
+          <span className="agent-pill-name">{agentLabel(agent)}</span>
+          {meta ? <span className="agent-pill-meta">{meta}</span> : null}
+          <span
+            className={`agent-pill-status tone-${statusToneSafe(agent.status)}`}
+          >
+            {agentStatusLabel(agent.status)}
+          </span>
+        </span>
+        {reason ? (
+          <span className="agent-pill-reason">{firstLine(reason, 120)}</span>
         ) : null}
-        {agent.profileId ?? agent.model ?? agent.adapter}
-        <span className="sep">·</span>
-        {count(agent.turns, "turn")}
       </span>
-      <span className={`agent-row-state tone-${statusToneSafe(agent.status)}`}>
-        {agent.status === "succeeded" ? "done" : titleCase(agent.status)}
+      <span className="agent-pill-open" aria-hidden="true">
+        <Icon name="chevron" size={12} />
       </span>
     </button>
   );
@@ -420,6 +533,69 @@ export function GoalsSection({
   );
 }
 
+function artifactTone(state: string): string {
+  if (state === "staged" || state === "present" || state === "complete") {
+    return "good";
+  }
+  if (state === "missing" || state === "invalid" || state === "failed") {
+    return "bad";
+  }
+  if (state === "declared" || state === "pending" || state === "required") {
+    return "warn";
+  }
+  return "idle";
+}
+
+export function ArtifactStrip({
+  artifacts,
+  title = "Artifacts",
+}: {
+  artifacts: readonly Artifact[];
+  title?: string;
+}) {
+  if (artifacts.length === 0) return null;
+  const issues = artifacts.filter(
+    (artifact) => artifact.state === "missing" || artifact.state === "invalid",
+  ).length;
+  return (
+    <section
+      className="artifacts"
+      id="artifacts"
+      aria-labelledby="artifacts-title"
+    >
+      <div className="section-head">
+        <h2 className="section-title" id="artifacts-title">
+          {title}
+        </h2>
+        <span className="section-meta">
+          {count(artifacts.length, "artifact")}
+          {issues > 0 ? ` · ${issues} issue${issues === 1 ? "" : "s"}` : ""}
+        </span>
+      </div>
+      <ul className="artifact-list">
+        {artifacts.map((artifact) => (
+          <li
+            key={artifact.id}
+            className={`artifact-item tone-${artifactTone(artifact.state)}`}
+          >
+            <span className="artifact-dot" aria-hidden="true" />
+            <span className="artifact-name" title={artifact.id}>
+              {humanizeIdentifier(artifact.id)}
+            </span>
+            <span className="artifact-state">{titleCase(artifact.state)}</span>
+            {artifact.required ? (
+              <span className="artifact-required">required</span>
+            ) : null}
+            {artifact.error ? (
+              <span className="artifact-error">{artifact.error}</span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function ArtifactsSection({ run }: { run: RunDetail }) {
   if (run.artifacts.length === 0) {
     return (
@@ -543,7 +719,7 @@ export function ActivityList({
               {event.omitted && event.omitted !== event.message ? (
                 <span className="event-message muted">{event.omitted}</span>
               ) : null}
-              {event.data !== undefined && event.data !== null ? (
+              {hasMeaningfulValue(event.data) ? (
                 <details className="event-data">
                   <summary>Event data</summary>
                   <Projection value={event.data} maxDepth={3} />
@@ -821,11 +997,11 @@ export function DiagnosticsSection({
     (artifact) => artifact.state === "missing" || artifact.state === "invalid",
   );
   const extras: Array<[string, unknown]> = [];
-  if (run.config.settings !== undefined) {
+  if (hasMeaningfulValue(run.config.settings)) {
     extras.push(["settings", run.config.settings]);
   }
   for (const key of ["header", "summary"]) {
-    if (run.raw[key] !== undefined) extras.push([key, run.raw[key]]);
+    if (hasMeaningfulValue(run.raw[key])) extras.push([key, run.raw[key]]);
   }
   return (
     <div className="diagnostics">
@@ -883,11 +1059,9 @@ export function DiagnosticsSection({
           <p className="small muted">{run.lifecycleReason}</p>
         </div>
       ) : null}
-      <div className="diag-block">
-        <h3 className="diag-title">Artifacts</h3>
-        {issues.length === 0 ? (
-          <p className="muted small">No missing or invalid artifacts.</p>
-        ) : (
+      {issues.length > 0 ? (
+        <div className="diag-block">
+          <h3 className="diag-title">Artifact problems</h3>
           <ul className="issue-list">
             {issues.map((artifact) => (
               <li key={artifact.id}>
@@ -897,15 +1071,11 @@ export function DiagnosticsSection({
               </li>
             ))}
           </ul>
-        )}
-      </div>
-      <div className="diag-block">
-        <h3 className="diag-title">Modules</h3>
-        {modules.length === 0 ? (
-          <p className="muted small">
-            No UI modules are configured for this project.
-          </p>
-        ) : (
+        </div>
+      ) : null}
+      {modules.length > 0 ? (
+        <div className="diag-block">
+          <h3 className="diag-title">Modules</h3>
           <ul className="module-list">
             {modules.map((module) => (
               <li key={module.id}>
@@ -915,8 +1085,8 @@ export function DiagnosticsSection({
               </li>
             ))}
           </ul>
-        )}
-      </div>
+        </div>
+      ) : null}
       {bootstrap ? (
         <div className="diag-block">
           <h3 className="diag-title">Presentation</h3>

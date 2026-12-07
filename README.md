@@ -19,7 +19,7 @@ npm packages. They share one release version. See
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `apps/core` (`@nones/agentflow-core`)                      | contracts, persistence, scheduler, quotas, local socket server/client, strategy registry |
 | `apps/cli` (`@nones/agentflow`)                            | trusted TS/JS script loader, config, provider/strategy composition, CLI                  |
-| `apps/web-ui` (`@nones/agentflow-ui`)                      | opt-in local web console, presentation layouts and harness integrations                  |
+| `apps/web-ui` (`@nones/agentflow-ui`)                      | opt-in workflow-first local web console, presentation layouts and harness integrations   |
 | `strategy/agent` (`@nones/agentflow-strategy-agent`)       | single-agent strategy and `agent()` helper                                               |
 | `strategy/workflow` (`@nones/agentflow-strategy-workflow`) | wave-based workflow strategy                                                             |
 | `strategy/goal` (`@nones/agentflow-strategy-goal`)         | same-session goal strategy                                                               |

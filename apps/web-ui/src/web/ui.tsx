@@ -205,6 +205,13 @@ export function statusLabel(status: string): string {
   }
 }
 
+/** Shorter step wording for the workflow rows. */
+export function agentStatusLabel(status: string): string {
+  if (status === "succeeded") return "Done";
+  if (status === "pending") return "Waiting";
+  return statusLabel(status);
+}
+
 export function StatusDot({
   status,
   pulse = false,

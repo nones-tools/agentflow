@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import {
   AgentFlowError,
+  canonicalProjectId,
   InspectionReader,
   INSPECTION_DEFAULT_LIMIT,
   INSPECTION_MAX_LIMIT,
@@ -9,6 +10,7 @@ import {
   type LogsPage,
   type ReadLogsOptions,
   type RunHeader,
+  type RunStatus,
   type StepSummary,
 } from "@nones/agentflow-core";
 import type { PresentationConfiguration } from "@nones/agentflow-core";
@@ -39,6 +41,12 @@ export interface ListRunsResult {
 
 export interface ReadRunOptions {
   limit?: number;
+  /**
+   * Additive run-list filter. The default list keeps its creation-order
+   * contract; a status filter is applied inside the project scope before the
+   * cap so an old running run cannot be hidden by newer history.
+   */
+  status?: RunStatus;
 }
 
 export interface ReadActivityOptions extends ReadLogsOptions {}
@@ -54,6 +62,9 @@ export async function listRuns(
   options: ReadRunOptions = {},
 ): Promise<ListRunsResult> {
   const limit = clampLimit(options.limit, 100, 200);
+  if (options.status !== undefined) {
+    return listRunsByStatus(databasePath, projectDir, limit, options.status);
+  }
   let reader: InspectionReader | undefined;
   try {
     reader = new InspectionReader(databasePath);
@@ -85,6 +96,85 @@ export async function listRuns(
   } finally {
     reader?.close();
   }
+}
+
+function listRunsByStatus(
+  databasePath: string,
+  projectDir: string,
+  limit: number,
+  status: RunStatus,
+): ListRunsResult {
+  // Keep the owner-only and schema checks of the shared inspection reader, then
+  // run one bounded project-scoped query with the additive status predicate
+  // before LIMIT. A run older than the newest 100 history rows is still found.
+  let reader: InspectionReader | undefined;
+  try {
+    reader = new InspectionReader(databasePath);
+  } finally {
+    reader?.close();
+  }
+  const projectId = canonicalProjectId(projectDir);
+  let db: Database | undefined;
+  try {
+    db = new Database(databasePath, { readonly: true });
+    const rows = db
+      .query<
+        {
+          id: string;
+          name: string | null;
+          status: RunStatus;
+          project_id: string | null;
+          project_dir: string | null;
+          strategy: string;
+          created_at: number;
+          updated_at: number;
+        },
+        SQLQueryBindings[]
+      >(
+        `SELECT id, name, status, project_id, project_dir, strategy, created_at, updated_at
+         FROM runs
+         WHERE (project_id = ? OR project_dir = ?) AND status = ?
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(projectId, projectId, status, limit + 1);
+    const visible = rows.slice(0, limit);
+    const adapters = adapterMap(
+      databasePath,
+      visible.map((row) => row.id),
+    );
+    return {
+      limit,
+      truncated: rows.length > limit,
+      runs: visible.map((row) => ({
+        id: row.id,
+        ...(row.name === null ? {} : { name: row.name }),
+        status: row.status,
+        strategy: row.strategy,
+        adapter: adapters.get(row.id) ?? "unknown",
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        project: projectRecord(row.project_id, row.project_dir),
+      })),
+    };
+  } finally {
+    db?.close();
+  }
+}
+
+function projectRecord(
+  projectId: string | null,
+  projectDir: string | null,
+): { id?: string; dir?: string } {
+  const result: { id?: string; dir?: string } = {};
+  if (projectDir !== null) {
+    try {
+      result.dir = canonicalProjectId(projectDir);
+    } catch {
+      result.dir = projectDir;
+    }
+  }
+  if (projectId !== null) result.id = projectId;
+  return result;
 }
 
 /**

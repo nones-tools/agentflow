@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import {
+  hasMeaningfulValue,
   type ActivityEvent,
   type Agent,
   type BoardData,
@@ -48,6 +49,7 @@ export interface InspectorProps {
   onSelectAgent: (id: string) => void;
   tab: string;
   onTabChange: (tab: string) => void;
+  onClose: () => void;
   headRef?: RefObject<HTMLDivElement | null>;
   activity: PagedView<ActivityEvent>;
   history: HistoryView;
@@ -64,7 +66,7 @@ export interface InspectorProps {
   now: number;
 }
 
-const TAB_IDS = ["conversation", "activity", "config", "tasks", "diagnostics"];
+const TAB_IDS = ["conversation", "activity", "details"];
 
 export function Inspector(props: InspectorProps) {
   const {
@@ -74,12 +76,14 @@ export function Inspector(props: InspectorProps) {
     onSelectAgent,
     tab,
     onTabChange,
+    onClose,
     headRef,
     board,
     selectedTaskId,
     onSelectTask,
     runTasks,
     agentTasks,
+    activity,
   } = props;
   const linkedCount = selectedAgent
     ? agentTasks.data?.tasks.length
@@ -88,6 +92,14 @@ export function Inspector(props: InspectorProps) {
     linkedCount ??
     (board.data?.state === "available" ? board.data.tasks.length : 0);
   const activeTab = TAB_IDS.includes(tab) ? tab : "conversation";
+  const showActivity =
+    activity.items.length > 0 || activity.error !== null || tab === "activity";
+  const hasTaskContent =
+    taskCount > 0 ||
+    selectedTaskId !== null ||
+    agentTasks.error !== null ||
+    runTasks.error !== null ||
+    board.error !== null;
   const index = selectedAgent
     ? agents.findIndex((agent) => agent.id === selectedAgent.id)
     : -1;
@@ -96,30 +108,40 @@ export function Inspector(props: InspectorProps) {
     index >= 0 && index < agents.length - 1 ? agents[index + 1] : undefined;
 
   return (
-    <aside className="inspector" aria-label="Inspector">
+    <aside className="inspector" aria-label="Step inspector">
       <div className="inspector-head" ref={headRef} tabIndex={-1}>
         <div className="inspector-title-row">
-          <span className="eyebrow">Agent inspector</span>
-          <div className="agent-stepper">
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="Previous agent"
-              disabled={!previous}
-              onClick={() => previous && onSelectAgent(previous.id)}
-            >
-              <span className="flip">
+          <span className="eyebrow">Step</span>
+          <div className="inspector-head-actions">
+            <div className="agent-stepper">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Previous agent"
+                disabled={!previous}
+                onClick={() => previous && onSelectAgent(previous.id)}
+              >
+                <span className="flip">
+                  <Icon name="chevron" size={13} />
+                </span>
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Next agent"
+                disabled={!next}
+                onClick={() => next && onSelectAgent(next.id)}
+              >
                 <Icon name="chevron" size={13} />
-              </span>
-            </button>
+              </button>
+            </div>
             <button
               type="button"
-              className="icon-button"
-              aria-label="Next agent"
-              disabled={!next}
-              onClick={() => next && onSelectAgent(next.id)}
+              className="icon-button inspector-close"
+              aria-label="Close inspector"
+              onClick={onClose}
             >
-              <Icon name="chevron" size={13} />
+              <Icon name="close" size={15} />
             </button>
           </div>
         </div>
@@ -133,7 +155,7 @@ export function Inspector(props: InspectorProps) {
                 if (event.target.value) onSelectAgent(event.target.value);
               }}
             >
-              {agents.length === 0 ? <option value="">No agents</option> : null}
+              {agents.length === 0 ? <option value="">No steps</option> : null}
               {agents.map((agent) => (
                 <option key={agent.id} value={agent.id}>
                   {agent.id} · {agent.status}
@@ -167,10 +189,8 @@ export function Inspector(props: InspectorProps) {
           onChange={onTabChange}
           items={[
             { id: "conversation", label: "Conversation" },
-            { id: "activity", label: "Activity" },
-            { id: "config", label: "Config" },
-            { id: "tasks", label: "Tasks", badge: taskCount },
-            { id: "diagnostics", label: "Diagnostics" },
+            ...(showActivity ? [{ id: "activity", label: "Activity" }] : []),
+            { id: "details", label: "Details" },
           ]}
         />
       </div>
@@ -184,37 +204,23 @@ export function Inspector(props: InspectorProps) {
             active={activeTab === "conversation"}
           />
         </TabPanel>
-        <TabPanel id="activity" activeId={activeTab} idPrefix="inspector">
-          <AgentActivityPanel
-            run={run}
-            agent={selectedAgent}
-            activity={props.activity}
-            onSelectAgent={onSelectAgent}
-          />
-        </TabPanel>
-        <TabPanel id="config" activeId={activeTab} idPrefix="inspector">
-          <ConfigPanel run={run} agent={selectedAgent} now={props.now} />
-        </TabPanel>
-        <TabPanel id="tasks" activeId={activeTab} idPrefix="inspector">
-          <TasksPanel
-            linked={selectedAgent ? agentTasks : runTasks}
-            linkedLabel={
-              selectedAgent
-                ? `linked to ${selectedAgent.id}`
-                : "linked to this run"
-            }
-            board={board}
-            detail={props.boardTask}
-            selectedTaskId={selectedTaskId}
-            onSelectTask={onSelectTask}
-            onClearTask={props.onClearTask}
-          />
-        </TabPanel>
-        <TabPanel id="diagnostics" activeId={activeTab} idPrefix="inspector">
-          <InspectorDiagnostics
+        {showActivity ? (
+          <TabPanel id="activity" activeId={activeTab} idPrefix="inspector">
+            <AgentActivityPanel
+              run={run}
+              agent={selectedAgent}
+              activity={props.activity}
+              onSelectAgent={onSelectAgent}
+            />
+          </TabPanel>
+        ) : null}
+        <TabPanel id="details" activeId={activeTab} idPrefix="inspector">
+          <InspectorDetails
             {...props}
             run={run}
             selectedAgent={selectedAgent}
+            hasTaskContent={hasTaskContent}
+            taskCount={taskCount}
           />
         </TabPanel>
       </div>
@@ -611,27 +617,39 @@ function ConfigPanel({
         <KeyValue label="Adapter" mono>
           {agent.adapter}
         </KeyValue>
-        <KeyValue label="Profile" mono>
-          {agent.profileId ?? "—"}
-        </KeyValue>
-        <KeyValue label="Model" mono>
-          {agent.model ?? "—"}
-        </KeyValue>
+        {agent.profileId ? (
+          <KeyValue label="Profile" mono>
+            {agent.profileId}
+          </KeyValue>
+        ) : null}
+        {agent.model ? (
+          <KeyValue label="Model" mono>
+            {agent.model}
+          </KeyValue>
+        ) : null}
         <KeyValue label="Turns" mono>
           {agent.turns}
         </KeyValue>
-        <KeyValue label="Attempts" mono>
-          {agent.attempts ?? "—"}
-        </KeyValue>
-        <KeyValue label="Session" mono>
-          {agent.session ? agent.session.slice(0, 24) : "—"}
-        </KeyValue>
-        <KeyValue label="Started" title={absoluteTime(agent.startedAt)}>
-          {relativeTime(agent.startedAt, now)}
-        </KeyValue>
-        <KeyValue label="Finished" title={absoluteTime(agent.finishedAt)}>
-          {relativeTime(agent.finishedAt, now)}
-        </KeyValue>
+        {agent.attempts !== undefined && agent.attempts > 0 ? (
+          <KeyValue label="Attempts" mono>
+            {agent.attempts}
+          </KeyValue>
+        ) : null}
+        {agent.session ? (
+          <KeyValue label="Session" mono>
+            {agent.session.slice(0, 24)}
+          </KeyValue>
+        ) : null}
+        {agent.startedAt !== undefined ? (
+          <KeyValue label="Started" title={absoluteTime(agent.startedAt)}>
+            {relativeTime(agent.startedAt, now)}
+          </KeyValue>
+        ) : null}
+        {agent.finishedAt !== undefined ? (
+          <KeyValue label="Finished" title={absoluteTime(agent.finishedAt)}>
+            {relativeTime(agent.finishedAt, now)}
+          </KeyValue>
+        ) : null}
       </dl>
       {agent.reason ? (
         <div className="config-block">
@@ -651,14 +669,18 @@ function ConfigPanel({
           <Projection value={agent.counts} maxDepth={3} />
         </details>
       ) : null}
-      <details className="config-details">
-        <summary>Run configuration</summary>
-        <Projection value={run.config} maxDepth={4} />
-      </details>
-      <details className="config-details">
-        <summary>Step record</summary>
-        <Projection value={agent.raw} maxDepth={3} />
-      </details>
+      {hasMeaningfulValue(run.config) ? (
+        <details className="config-details">
+          <summary>Run configuration</summary>
+          <Projection value={run.config} maxDepth={4} />
+        </details>
+      ) : null}
+      {hasMeaningfulValue(agent.raw) ? (
+        <details className="config-details">
+          <summary>Step record</summary>
+          <Projection value={agent.raw} maxDepth={3} />
+        </details>
+      ) : null}
     </div>
   );
 }
@@ -883,6 +905,46 @@ function TaskDetail({
   );
 }
 
+function InspectorDetails(
+  props: InspectorProps & { hasTaskContent: boolean; taskCount: number },
+) {
+  const { run, selectedAgent, board, runTasks, agentTasks, selectedTaskId } =
+    props;
+  return (
+    <div className="inspector-details">
+      {selectedAgent ? (
+        <ConfigPanel run={run} agent={selectedAgent} now={props.now} />
+      ) : null}
+      {props.hasTaskContent ? (
+        <div className="inspector-section">
+          <h3 className="config-title">
+            Tasks
+            {props.taskCount > 0 ? ` · ${props.taskCount}` : ""}
+          </h3>
+          <TasksPanel
+            linked={selectedAgent ? agentTasks : runTasks}
+            linkedLabel={
+              selectedAgent
+                ? `linked to ${selectedAgent.id}`
+                : "linked to this run"
+            }
+            board={board}
+            detail={props.boardTask}
+            selectedTaskId={selectedTaskId}
+            onSelectTask={props.onSelectTask}
+            onClearTask={props.onClearTask}
+          />
+        </div>
+      ) : null}
+      <InspectorDiagnostics
+        {...props}
+        run={run}
+        selectedAgent={selectedAgent}
+      />
+    </div>
+  );
+}
+
 function InspectorDiagnostics({
   run,
   activity,
@@ -918,34 +980,43 @@ function InspectorDiagnostics({
           <StatusDot status={online ? "succeeded" : "failed"} />
           {online ? " online" : " offline"}
         </KeyValue>
-        <KeyValue
-          label="Last refresh"
-          title={absoluteTime(lastUpdated ?? undefined)}
-        >
-          {lastUpdated ? relativeTime(lastUpdated, now) : "—"}
-        </KeyValue>
-        <KeyValue label="Demo fixture" mono>
-          {bootstrap?.demo.enabled ? "yes" : "no"}
-        </KeyValue>
+        {lastUpdated ? (
+          <KeyValue label="Last refresh" title={absoluteTime(lastUpdated)}>
+            {relativeTime(lastUpdated, now)}
+          </KeyValue>
+        ) : null}
+        {bootstrap?.demo.enabled ? (
+          <KeyValue label="Demo fixture" mono>
+            yes
+          </KeyValue>
+        ) : null}
         <KeyValue label="Run status">
           <StatusPill status={run.status} />
         </KeyValue>
-        <KeyValue label="History state" mono>
-          {history.meta?.state ?? "not loaded"}
-        </KeyValue>
-        <KeyValue label="Activity" mono>
-          {activity.items.length} loaded
-        </KeyValue>
-        <KeyValue label="Board" mono>
-          {board.data?.state ?? "not loaded"}
-        </KeyValue>
+        {history.meta ? (
+          <KeyValue label="History state" mono>
+            {history.meta.state}
+          </KeyValue>
+        ) : null}
+        {activity.items.length > 0 ? (
+          <KeyValue label="Activity" mono>
+            {activity.items.length} loaded
+          </KeyValue>
+        ) : null}
+        {board.data ? (
+          <KeyValue label="Board" mono>
+            {board.data.state}
+          </KeyValue>
+        ) : null}
         <KeyValue label="Presentation" mono>
           {run.presentation?.layout ?? "generic"} ·{" "}
           {run.presentation?.sections?.length ?? 0} sections
         </KeyValue>
-        <KeyValue label="Selected agent" mono>
-          {selectedAgent?.id ?? "—"}
-        </KeyValue>
+        {selectedAgent ? (
+          <KeyValue label="Selected agent" mono>
+            {selectedAgent.id}
+          </KeyValue>
+        ) : null}
       </dl>
       {run.error ? (
         <div className="alert alert-error" role="alert">
@@ -977,11 +1048,9 @@ function InspectorDiagnostics({
           </ul>
         </div>
       ) : null}
-      <div className="config-block">
-        <h3 className="config-title">Artifact problems</h3>
-        {artifactIssues.length === 0 ? (
-          <p className="small muted">No missing or invalid artifacts.</p>
-        ) : (
+      {artifactIssues.length > 0 ? (
+        <div className="config-block">
+          <h3 className="config-title">Artifact problems</h3>
           <ul className="issue-list">
             {artifactIssues.map((artifact) => (
               <li key={artifact.id}>
@@ -990,11 +1059,11 @@ function InspectorDiagnostics({
               </li>
             ))}
           </ul>
-        )}
-      </div>
-      <div className="config-block">
-        <h3 className="config-title">Modules</h3>
-        {bootstrap && bootstrap.modules.length > 0 ? (
+        </div>
+      ) : null}
+      {bootstrap && bootstrap.modules.length > 0 ? (
+        <div className="config-block">
+          <h3 className="config-title">Modules</h3>
           <ul className="module-list">
             {bootstrap.modules.map((module) => (
               <li key={module.id}>
@@ -1003,14 +1072,14 @@ function InspectorDiagnostics({
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="small muted">No UI modules are configured.</p>
-        )}
-      </div>
-      <details className="config-details">
-        <summary>Run detail record</summary>
-        <Projection value={run.raw} maxDepth={4} />
-      </details>
+        </div>
+      ) : null}
+      {hasMeaningfulValue(run.raw) ? (
+        <details className="config-details">
+          <summary>Run detail record</summary>
+          <Projection value={run.raw} maxDepth={4} />
+        </details>
+      ) : null}
     </div>
   );
 }

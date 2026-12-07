@@ -1,6 +1,6 @@
 # AgentFlow Web UI
 
-The optional `@nones/agentflow-ui` workspace runs a local browser console for AgentFlow. It reuses the CLI configuration, Unix socket, persisted run data and Beads operations. Install and start it separately from the workflow daemon. The first version is an inspector for running and historical work.
+The optional `@nones/agentflow-ui` workspace runs a local browser console for AgentFlow. It reuses the CLI configuration, Unix socket, persisted run data and Beads operations. Install and start it separately from the workflow daemon. It opens on running work as a workflow-first inspector with historical access.
 
 ```bash
 bun add --global @nones/agentflow-ui
@@ -78,7 +78,8 @@ The UI backend provides a fixed read-only JSON API.
 | Route                                          | Data                                                                             |
 | ---------------------------------------------- | -------------------------------------------------------------------------------- |
 | `GET /api/bootstrap`                           | Resolved presentation, available modules and safe project metadata               |
-| `GET /api/runs`                                | Bounded run list scoped to the selected workspace                                |
+| `GET /api/runs`                                | Bounded run list scoped to the selected workspace; newest by creation            |
+| `GET /api/runs?status=running`                 | Additive project-scoped status filter applied before the cap                     |
 | `GET /api/runs/:runId`                         | Redacted snapshot, phases/waves, agents and goal progress                        |
 | `GET /api/runs/:runId/activity`                | Bounded persisted timeline, failures and diagnostics                             |
 | `GET /api/runs/:runId/agents/:agentId/history` | Normalized visible messages, safe tool summaries and optional reasoning counters |
@@ -91,9 +92,70 @@ Use the existing CLI APIs (`runCli`/board operations and read-side helpers) or C
 
 ## Operator experience
 
-Create an original compact dark operations console with a run navigator, timeline and agent inspector. Give active, blocked, failed and complete work distinct readable statuses. Provide run filters, historical runs, keyboard-accessible navigable agent and task details, visible conversation history, inspectable configuration and empty/error/loading states. Default refresh is polling with no queued request accumulation. Preserve usable navigation on narrow screens. Fixture or demo data must be explicitly entered and visually marked; operational mode must use real AgentFlow data.
+The screen is a workflow, not an operations dashboard. A generous header names
+the run, states its status in plain language, shows done/total progress and
+offers an artifacts jump when the run declared artifacts. A connected vertical
+timeline lists named phases or waves with a small colored status dot, readable
+status text, and progress right-aligned. Expanded groups use pill-like agent
+rows. The active or failing group opens by default; a wave with one step goes
+directly to that step, and an empty or pending wave has no useless disclosure.
+Large waves show the live step plus failing or blocked steps first, then a real
+“N more” control. Selecting a step opens the inspector drawer with the
+conversation first; the drawer starts closed.
 
-On compact screens, use the Runs, Run and Inspector controls to switch panes. Selecting a run opens its details. Selecting an agent or task opens the inspector. On wider screens, the panes sit side by side. The selected run, agent and task carry across a resize. Tables with wide data can scroll inside their section.
+Artifacts appear as status chips near the timeline rather than a technical
+table. Optional integrations, empty settings, empty event payloads and empty
+task or module sections stay out of the primary path. Explicit failures and
+meaningful technical data remain available. Configured sections keep their
+declared order under the on-demand Details control, including an explicit empty
+`sections` list. Module sections render only under that Details control. The
+console never offers Stop, Resume, Configure or other write controls.
+
+Use a 14–16px prose size with Montserrat, falling back to safe system fonts.
+Use JetBrains Mono, Fira Code or Consolas only for code and identifiers. Bundle
+fonts locally with relative `@font-face` URLs; the console makes no external
+font or asset request.
+
+The console opens on running work. Its clean URL prefers a running execution
+even when that run is older than the newest history page, then selects a recent
+run only when the operator asks for Recent. An explicit `run` deep link resolves
+inside the fixed project and state scope and is never silently redirected: a run
+outside the list still loads, and a missing run shows a scoped not-found state.
+Automatic refreshes may replace an implicit selection, but never an explicit
+link or a run the operator selected.
+
+Create an original compact dark workflow console with a run navigator, workflow
+timeline and step inspector. Give active, blocked, failed, idle, paused and
+complete work distinct readable statuses. Provide a Running/Recent switch,
+search, historical runs, keyboard-accessible step details, visible conversation
+history and empty/error/loading states. Default refresh is polling with no
+queued request accumulation. Preserve usable navigation on narrow screens.
+Fixture or demo data must be explicitly entered and visually marked;
+operational mode must use real AgentFlow data.
+
+On compact screens, use the Runs, Workflow and Step controls to switch panes.
+The Step control appears only when a step drawer is open. Selecting a run opens
+its workflow. Selecting a step opens the inspector; closing it returns to the
+workflow. On wider screens, the inspector is a closed drawer that opens beside
+the workflow. The selected run, step and task carry across a resize. Tables with
+wide data can scroll inside their section.
+
+### Project and state scope
+
+The console matches the exact canonical project directory passed as the
+positional project, `--project` or `--cwd`. It reads `state.db` from the state
+directory resolved by the same trusted config (including `--config`) and
+environment as the CLI. Start it in, or point it at, the project whose daemon
+ran the workflow, with the same state directory and socket. A different project
+or state directory shows an honest scoped empty or not-found state; it never
+borrows runs from another scope. The socket is used only for the optional
+daemon-liveness probe; persisted data comes from the read-only SQLite file.
+
+`GET /api/runs` keeps its default newest-by-creation contract. Add
+`?status=running` (or `active=running`) to run one bounded SQL query with the
+project scope and status predicate before the limit. That is how an old running
+execution is found behind more than 100 newer historical rows without changing
+the default list or the run-detail route.
 
 ## Harness integration
 
@@ -107,6 +169,6 @@ the operator's patch overlay. See [harness setup](../apps/web-ui/src/harnesses/R
 
 - Both existing daemons and existing strategy implementations work without presentation metadata.
 - A custom strategy and an imported UI module render configuration-driven sections.
-- Working history navigation, board detail and activity filtering are covered by tests. Unauthorized origins, unsupported/mutating HTTP calls and secret/history redaction are tested.
+- Working history navigation, board detail and activity filtering are covered by tests. The additive running filter is tested against a run older than 100 newer history rows. Unauthorized origins, unsupported/mutating HTTP calls and secret/history redaction are tested.
 - Verify the packaged UI starts from an isolated Bun consumer and renders with real demo fixtures and a connected local daemon. Exercise run selection, goals, agent history, task detail, artifacts and module sections in a real browser at 320, 390, 768, 1024, 1440 and 2560 CSS pixels. Check keyboard navigation, deep links and that selection survives a resize.
 - Run workspace formatting, import rules, builds, typechecking, tests, and package smoke checks. Keep release/publication separate from implementation delivery.

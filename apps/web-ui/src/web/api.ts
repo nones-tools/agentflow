@@ -25,6 +25,10 @@ export function errorMessage(error: unknown): string {
   return "Unexpected request failure";
 }
 
+export function errorStatus(error: unknown): number | undefined {
+  return error instanceof ApiError ? error.status : undefined;
+}
+
 function isEnvelope(
   value: unknown,
 ): value is { ok: boolean; data?: unknown; error?: unknown } {

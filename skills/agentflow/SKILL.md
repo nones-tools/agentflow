@@ -14,7 +14,9 @@ For a custom CLI or host application, use `@nones/agentflow-core` directly.
 
 Use the optional `@nones/agentflow-ui` package to inspect workflows in a
 browser. Start `agentflow-ui` for the selected project after starting its
-AgentFlow daemon. Use `agentflow-ui --demo` for explicit sample data.
+AgentFlow daemon. Use `agentflow-ui --demo` for explicit sample data. The console
+opens on running work, keeps technical sections behind Details, and uses the
+configured timeline and artifact sections for its workflow surface.
 Strategies can include `presentationConfiguration`. A project or global
 configuration can override the title, layout and sections by strategy ID.
 See the [authoring guide](references/authoring.md#web-ui-presentations).

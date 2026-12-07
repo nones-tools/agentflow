@@ -7,26 +7,32 @@ import {
   type RefObject,
 } from "react";
 import {
+  combineRunLists,
   fallbackPresentation,
-  matchesFilter,
+  hasMeaningfulValue,
+  inspectorTabForQuery,
   mergeActivity,
   mergeHistory,
+  nextRunSelection,
   normalizeActivityPage,
   normalizeBoard,
   normalizeBoardTaskDetail,
   normalizeBootstrap,
   normalizeHistoryPage,
+  normalizeInspectorTab,
   normalizeQuery,
   normalizeRunDetail,
   normalizeRunTasks,
   normalizeRuns,
+  preferredAgentId,
   presentationFor,
-  RUN_FILTERS,
+  runStepProgress,
   type ActivityEvent,
   type Bootstrap,
   type HistoryMessage,
   type RunDetail,
-  type RunFilter,
+  type RunListMode,
+  type RunSelectionSource,
   type RunSummary,
 } from "./model";
 import { absoluteTime, count, percent, relativeTime, shortId } from "./format";
@@ -35,6 +41,7 @@ import { Inspector } from "./inspector";
 import {
   ActivitySection,
   AgentsSection,
+  ArtifactStrip,
   ArtifactsSection,
   DiagnosticsSection,
   GoalsSection,
@@ -43,6 +50,7 @@ import {
   TasksSection,
   TimelineSection,
   type PagedView,
+  type ResourceView,
 } from "./sections";
 import {
   BrandMark,
@@ -53,10 +61,9 @@ import {
   StatusDot,
   StatusPill,
   Tag,
+  statusLabel,
   type IconName,
 } from "./ui";
-
-type View = "all" | "workflow" | "agents" | "goals";
 
 type Pane = "runs" | "run" | "inspector";
 
@@ -64,9 +71,11 @@ const COMPACT_QUERY = "(max-width: 1180px)";
 
 const PANES: Array<{ id: Pane; label: string; icon: IconName }> = [
   { id: "runs", label: "Runs", icon: "pulse" },
-  { id: "run", label: "Run", icon: "workflow" },
-  { id: "inspector", label: "Inspector", icon: "agents" },
+  { id: "run", label: "Workflow", icon: "workflow" },
+  { id: "inspector", label: "Step", icon: "agents" },
 ];
+
+const INSPECTOR_TABS = ["conversation", "activity", "details"] as const;
 
 function useCompactLayout(): boolean {
   const [compact, setCompact] = useState(
@@ -91,7 +100,8 @@ function paneFromQuery(query: {
   if (
     query.agent ||
     query.task ||
-    (query.tab !== undefined && query.tab !== "conversation")
+    (query.tab !== undefined &&
+      normalizeInspectorTab(query.tab) !== "conversation")
   ) {
     return "inspector";
   }
@@ -118,29 +128,15 @@ function paneFromLocation(
   return paneFromQuery(query);
 }
 
-const VIEWS: Array<{ id: View; label: string; short: string; icon: IconName }> =
-  [
-    { id: "all", label: "All runs", short: "All", icon: "pulse" },
-    {
-      id: "workflow",
-      label: "Workflows",
-      short: "Workflows",
-      icon: "workflow",
-    },
-    { id: "agents", label: "Agents", short: "Agents", icon: "agents" },
-    { id: "goals", label: "Goals", short: "Goals", icon: "goals" },
-  ];
-
 const REFRESH_MS = 8000;
 
 export function App() {
   const initial = useMemo(() => normalizeQuery(window.location.search), []);
-  const [view, setView] = useState<View>(initial.view ?? "all");
-  const [filter, setFilter] = useState<RunFilter>(
-    (initial.filter as RunFilter | undefined) ?? "all",
+  const [mode, setMode] = useState<RunListMode>(
+    initial.mode ?? (initial.run ? "all" : "running"),
   );
   const [search, setSearch] = useState("");
-  const [tab, setTab] = useState(initial.tab ?? "conversation");
+  const [tab, setTab] = useState(inspectorTabForQuery(initial));
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     initial.run ?? null,
   );
@@ -150,6 +146,16 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
     initial.task ?? null,
   );
+  const [inspectorOpen, setInspectorOpen] = useState(
+    Boolean(
+      initial.agent ||
+      initial.task ||
+      (initial.tab !== undefined &&
+        normalizeInspectorTab(initial.tab) !== "conversation") ||
+      new URLSearchParams(window.location.search).get("pane") === "inspector",
+    ),
+  );
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [pane, setPane] = useState<Pane>(() =>
     paneFromLocation(window.location.search, initial),
   );
@@ -162,6 +168,10 @@ export function App() {
   compactRef.current = compact;
   const paneRef = useRef(pane);
   paneRef.current = pane;
+  const selectionSourceRef = useRef<RunSelectionSource | null>(
+    initial.run ? "explicit" : null,
+  );
+  const paneTouchedRef = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const compactNavRef = useRef<HTMLElement>(null);
@@ -177,7 +187,12 @@ export function App() {
     normalizeBootstrap,
     refreshKey,
   );
-  const runs = useResource("/api/runs", normalizeRuns, refreshKey);
+  const runningRuns = useResource(
+    "/api/runs?status=running&limit=100",
+    normalizeRuns,
+    refreshKey,
+  );
+  const allRuns = useResource("/api/runs?limit=100", normalizeRuns, refreshKey);
   const detail = useResource(
     selectedRunId
       ? `/api/runs/${encodeURIComponent(selectedRunId)}?limit=500`
@@ -223,49 +238,31 @@ export function App() {
     refreshKey,
   );
 
-  const layoutFor = useCallback(
-    (strategy: string) => bootstrap.data?.presentations[strategy]?.layout,
-    [bootstrap.data],
+  const runningList = useMemo(() => {
+    if (runningRuns.data !== null) return runningRuns.data;
+    // If the additive query failed, do not invent running work; the newest
+    // history page is only a fallback for displaying honest labels.
+    return (allRuns.data ?? []).filter((run) => run.status === "running");
+  }, [runningRuns.data, allRuns.data]);
+  const combinedRuns = useMemo(
+    () => combineRunLists(runningList, allRuns.data ?? []),
+    [runningList, allRuns.data],
   );
-
-  const viewCounts = useMemo(() => {
-    const all = runs.data ?? [];
-    const result: Record<View, number> = {
-      all: all.length,
-      workflow: 0,
-      agents: 0,
-      goals: 0,
-    };
-    for (const run of all) {
-      const layout = layoutFor(run.strategy);
-      if (layout) result[layout] += 1;
-    }
-    return result;
-  }, [runs.data, layoutFor]);
-
+  const modeRuns = mode === "running" ? runningList : combinedRuns;
   const filteredRuns = useMemo(() => {
-    const all = runs.data ?? [];
     const query = search.trim().toLowerCase();
-    return all.filter((run) => {
-      if (view !== "all") {
-        if (!bootstrap.data) {
-          // Bootstrap failure should not hide work; the generic view stays usable.
-        } else if (layoutFor(run.strategy) !== view) {
-          return false;
-        }
-      }
-      if (!matchesFilter(run.status, filter)) return false;
-      if (query === "") return true;
-      return [run.name ?? "", run.id, run.strategy, run.adapter]
+    if (query === "") return modeRuns;
+    return modeRuns.filter((run) =>
+      [run.name ?? "", run.id, run.strategy, run.adapter]
         .join(" ")
         .toLowerCase()
-        .includes(query);
-    });
-  }, [runs.data, view, filter, search, bootstrap.data, layoutFor]);
+        .includes(query),
+    );
+  }, [modeRuns, search]);
 
   const activeSummary = useMemo(
-    () => runs.data?.find((run) => run.id === selectedRunId) ?? null,
-    [runs.data, selectedRunId],
+    () => combinedRuns.find((run) => run.id === selectedRunId) ?? null,
+    [combinedRuns, selectedRunId],
   );
   const presentation = useMemo(
     () => presentationFor(detail.data, activeSummary, bootstrap.data),
@@ -275,71 +272,140 @@ export function App() {
     presentation.sections === undefined
       ? (fallbackPresentation().sections ?? [])
       : presentation.sections;
+  const primarySections = useMemo(() => {
+    if (presentation.sections === undefined) {
+      return [
+        { id: "timeline", title: "Workflow", kind: "timeline" },
+        { id: "artifacts", title: "Artifacts", kind: "artifacts" },
+      ] satisfies import("./model").PresentationSection[];
+    }
+    return sections.filter(
+      (section) => section.kind === "timeline" || section.kind === "artifacts",
+    );
+  }, [presentation.sections, sections]);
+  const detailsSections = useMemo(
+    () =>
+      sections.filter((section) =>
+        detailsSectionHasContent(
+          section,
+          runDetail,
+          activity.items.length,
+          activity.error !== null,
+          board,
+          runTasks,
+          bootstrap.data?.modules ?? [],
+        ),
+      ),
+    [
+      sections,
+      runDetail,
+      activity.items.length,
+      activity.error,
+      board,
+      runTasks,
+      bootstrap.data,
+    ],
+  );
+  const hasDetails = detailsSections.length > 0;
+  const hasArtifacts =
+    (runDetail?.artifacts.length ?? 0) > 0 &&
+    primarySections.some((section) => section.kind === "artifacts");
 
   useEffect(() => {
-    if (!runs.data) return;
-    if (selectedRunId === null) {
-      if (filteredRuns.length > 0) {
-        setSelectedRunId(filteredRuns[0].id);
-        setSelectedAgentId(null);
-        setSelectedTaskId(null);
-        setTab("conversation");
-      }
-      return;
+    if (!runningRuns.data && !allRuns.data) return;
+    const decision = nextRunSelection({
+      source: selectionSourceRef.current,
+      mode,
+      currentId: selectedRunId,
+      running: runningList,
+      all: combinedRuns,
+    });
+    if (decision.keep) return;
+    if (decision.id === selectedRunId) return;
+    setSelectedRunId(decision.id);
+    selectionSourceRef.current = decision.id === null ? null : "auto";
+    setSelectedAgentId(null);
+    setSelectedTaskId(null);
+    setTab("conversation");
+    if (
+      decision.id !== null &&
+      compactRef.current &&
+      !paneTouchedRef.current &&
+      paneRef.current === "runs"
+    ) {
+      setPane("run");
     }
-    // Keep deep links to runs outside the bounded list; only move selection
-    // when the list proves the current run is filtered out.
-    const known = runs.data.some((run) => run.id === selectedRunId);
-    const visible = filteredRuns.some((run) => run.id === selectedRunId);
-    if (known && !visible) {
-      setSelectedRunId(filteredRuns[0]?.id ?? null);
-      setSelectedAgentId(null);
-      setSelectedTaskId(null);
-      setTab("conversation");
-    }
-  }, [runs.data, filteredRuns, selectedRunId]);
+  }, [
+    runningRuns.data,
+    allRuns.data,
+    runningList,
+    combinedRuns,
+    mode,
+    selectedRunId,
+  ]);
 
   useEffect(() => {
-    if (!detail.data) return;
-    const agents = detail.data.agents;
+    if (!inspectorOpen) return;
+    const agents = detail.data?.agents ?? [];
     if (agents.length === 0) {
       if (selectedAgentId !== null) setSelectedAgentId(null);
       return;
     }
-    if (
-      selectedAgentId === null ||
-      !agents.some((agent) => agent.id === selectedAgentId)
-    ) {
-      setSelectedAgentId(
-        agents.find((agent) => agent.status === "running")?.id ?? agents[0].id,
-      );
-    }
-  }, [detail.data, selectedAgentId]);
+    if (selectedAgentId && agents.some((agent) => agent.id === selectedAgentId))
+      return;
+    setSelectedAgentId(preferredAgentId(agents, selectedAgentId));
+  }, [inspectorOpen, detail.data, selectedAgentId]);
 
   useEffect(() => {
     const params = new URLSearchParams();
-    if (selectedRunId) params.set("run", selectedRunId);
+    const persistRun =
+      selectedRunId !== null &&
+      (selectionSourceRef.current === "explicit" ||
+        selectionSourceRef.current === "user" ||
+        selectedAgentId !== null ||
+        selectedTaskId !== null);
+    if (persistRun && selectedRunId) params.set("run", selectedRunId);
     if (selectedAgentId) params.set("agent", selectedAgentId);
-    if (view !== "all") params.set("view", view);
-    if (filter !== "all") params.set("filter", filter);
+    if (mode === "all") params.set("mode", "all");
     if (tab !== "conversation") params.set("tab", tab);
     if (selectedTaskId) params.set("task", selectedTaskId);
-    params.set("pane", pane);
+    if (inspectorOpen) params.set("pane", "inspector");
+    else if (pane === "runs" && paneTouchedRef.current)
+      params.set("pane", "runs");
     const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}`;
     if (`${window.location.pathname}${window.location.search}` !== next) {
       window.history.replaceState(null, "", next);
     }
-  }, [selectedRunId, selectedAgentId, view, filter, tab, selectedTaskId, pane]);
+  }, [
+    selectedRunId,
+    selectedAgentId,
+    mode,
+    tab,
+    selectedTaskId,
+    inspectorOpen,
+    pane,
+  ]);
 
   useEffect(() => {
     const onPopState = () => {
       const query = normalizeQuery(window.location.search);
-      setView(query.view ?? "all");
-      setFilter((query.filter as RunFilter | undefined) ?? "all");
-      setTab(query.tab ?? "conversation");
+      const hasRun = Boolean(query.run);
+      selectionSourceRef.current = hasRun ? "explicit" : null;
+      setMode(query.mode ?? (hasRun ? "all" : "running"));
+      setTab(inspectorTabForQuery(query));
       setSelectedRunId(query.run ?? null);
       setSelectedAgentId(query.agent ?? null);
       setSelectedTaskId(query.task ?? null);
+      setInspectorOpen(
+        Boolean(
+          query.agent ||
+          query.task ||
+          (query.tab !== undefined &&
+            normalizeInspectorTab(query.tab) !== "conversation") ||
+          new URLSearchParams(window.location.search).get("pane") ===
+            "inspector",
+        ),
+      );
       setPane(paneFromLocation(window.location.search, query));
     };
     window.addEventListener("popstate", onPopState);
@@ -420,7 +486,8 @@ export function App() {
 
   const lastUpdated = useMemo(() => {
     const times = [
-      runs.at,
+      runningRuns.at,
+      allRuns.at,
       detail.at,
       activity.at,
       history.at,
@@ -431,7 +498,8 @@ export function App() {
     ].filter((value): value is number => value !== null);
     return times.length > 0 ? Math.max(...times) : null;
   }, [
-    runs.at,
+    runningRuns.at,
+    allRuns.at,
     detail.at,
     activity.at,
     history.at,
@@ -442,67 +510,121 @@ export function App() {
   ]);
 
   const refreshing =
-    runs.refreshing ||
+    runningRuns.refreshing ||
+    allRuns.refreshing ||
     detail.refreshing ||
     board.refreshing ||
     activity.refreshing ||
     runTasks.refreshing;
 
-  const apiError = runs.error ?? bootstrap.error;
+  const apiError = allRuns.error ?? runningRuns.error ?? bootstrap.error;
+  const runningUnavailable =
+    runningRuns.error !== null && runningRuns.data === null;
   const connectionStatus =
     !online || apiError ? "failed" : detail.loading ? "pending" : "running";
 
   const focusPane = useCallback((target: Pane) => {
+    paneTouchedRef.current = true;
     setPane(target);
     if (compactRef.current) setFocusTick((value) => value + 1);
   }, []);
 
+  const openInspector = useCallback(() => {
+    const entering = !inspectorOpen || paneRef.current !== "inspector";
+    setInspectorOpen(true);
+    paneRef.current = "inspector";
+    paneTouchedRef.current = true;
+    setPane("inspector");
+    if (compactRef.current && entering) {
+      setFocusTick((value) => value + 1);
+    }
+  }, [inspectorOpen]);
+
+  const closeInspector = useCallback(() => {
+    setInspectorOpen(false);
+    setSelectedAgentId(null);
+    setSelectedTaskId(null);
+    setTab("conversation");
+    setPane("run");
+    paneTouchedRef.current = true;
+  }, []);
+
   const selectRun = useCallback(
     (id: string) => {
+      selectionSourceRef.current = "user";
       setSelectedRunId(id);
       setSelectedAgentId(null);
       setSelectedTaskId(null);
       setTab("conversation");
+      setInspectorOpen(false);
+      setDetailsOpen(false);
       mainRef.current?.scrollTo({ top: 0, behavior: "auto" });
       focusPane("run");
     },
     [focusPane],
   );
 
-  const selectAgent = useCallback((id: string) => {
-    const entering = paneRef.current !== "inspector";
-    setSelectedAgentId(id);
+  const selectAgent = useCallback(
+    (id: string) => {
+      if (selectedRunId !== null) selectionSourceRef.current = "user";
+      setSelectedAgentId(id);
+      setTab("conversation");
+      openInspector();
+    },
+    [openInspector, selectedRunId],
+  );
+
+  const selectTask = useCallback(
+    (id: string) => {
+      if (selectedRunId !== null) selectionSourceRef.current = "user";
+      setSelectedTaskId(id);
+      setTab("details");
+      openInspector();
+    },
+    [openInspector, selectedRunId],
+  );
+
+  const openInspectorTab = useCallback(
+    (nextTab: string) => {
+      setTab(normalizeInspectorTab(nextTab));
+      openInspector();
+    },
+    [openInspector],
+  );
+
+  const changeMode = useCallback((next: RunListMode) => {
+    setMode(next);
+    if (
+      selectionSourceRef.current === "explicit" ||
+      selectionSourceRef.current === "user"
+    ) {
+      paneTouchedRef.current = true;
+      setPane("runs");
+      return;
+    }
+    selectionSourceRef.current = null;
+    setSelectedRunId(null);
+    setSelectedAgentId(null);
+    setSelectedTaskId(null);
     setTab("conversation");
-    setPane("inspector");
-    if (compactRef.current && entering) {
-      setFocusTick((value) => value + 1);
-    }
+    setInspectorOpen(false);
+    paneTouchedRef.current = true;
+    setPane("runs");
   }, []);
 
-  const selectTask = useCallback((id: string) => {
-    const entering = paneRef.current !== "inspector";
-    setSelectedTaskId(id);
-    setTab("tasks");
-    setPane("inspector");
-    if (compactRef.current && entering) {
-      setFocusTick((value) => value + 1);
-    }
+  const showRecent = useCallback(() => {
+    selectionSourceRef.current = null;
+    setMode("all");
+    setSelectedRunId(null);
+    setSelectedAgentId(null);
+    setSelectedTaskId(null);
+    setTab("conversation");
+    setInspectorOpen(false);
+    setPane("run");
+    paneTouchedRef.current = true;
   }, []);
 
-  const openInspectorTab = useCallback((nextTab: string) => {
-    const entering = paneRef.current !== "inspector";
-    setTab(nextTab);
-    setPane("inspector");
-    if (compactRef.current && entering) {
-      setFocusTick((value) => value + 1);
-    }
-  }, []);
-
-  const clearFilters = useCallback(() => {
-    setView("all");
-    setFilter("all");
-    setSearch("");
-  }, []);
+  const clearSearch = useCallback(() => setSearch(""), []);
 
   const projectLabel =
     bootstrap.data?.project.name ??
@@ -511,7 +633,11 @@ export function App() {
     activeSummary?.project?.dir;
 
   return (
-    <div className="app" data-pane={pane}>
+    <div
+      className="app"
+      data-pane={pane}
+      data-inspector={inspectorOpen ? "open" : "closed"}
+    >
       <a
         className="skip-link"
         href="#main"
@@ -525,21 +651,27 @@ export function App() {
       </a>
       <CompactNav
         pane={pane}
-        onSelect={setPane}
+        onSelect={(target) => {
+          paneTouchedRef.current = true;
+          if (target === "inspector") setInspectorOpen(true);
+          setPane(target);
+        }}
+        showInspector={inspectorOpen || selectedAgentId !== null}
         runs={filteredRuns.length}
         demo={bootstrap.data?.demo.enabled ?? false}
         navRef={compactNavRef}
       />
       <RunRail
         containerRef={railRef}
-        view={view}
-        onView={setView}
-        viewCounts={viewCounts}
-        filter={filter}
-        onFilter={setFilter}
+        mode={mode}
+        onMode={changeMode}
+        runningCount={runningList.length}
+        recentCount={combinedRuns.length}
         search={search}
         onSearch={setSearch}
+        onClearSearch={clearSearch}
         runs={filteredRuns}
+        totalRuns={modeRuns.length}
         selectedRunId={selectedRunId}
         onSelectRun={selectRun}
         project={projectLabel}
@@ -551,55 +683,21 @@ export function App() {
         refreshing={refreshing}
         now={now}
         onRefresh={refresh}
-        onClearFilters={clearFilters}
-        filtered={view !== "all" || filter !== "all" || search.trim() !== ""}
+        onShowRecent={showRecent}
+        runningUnavailable={runningUnavailable}
       />
 
       <main className="main" id="main" ref={mainRef} tabIndex={-1}>
-        <div className="main-topbar">
-          <div className="crumbs">
-            <span>Runs</span>
-            <Icon name="chevron" size={11} />
-            <span className="mono">
-              {selectedRunId ? shortId(selectedRunId, 16) : "none"}
-            </span>
-            <span className="crumb-view">
-              {VIEWS.find((item) => item.id === view)?.short}
-            </span>
-          </div>
-          <div className="topbar-actions">
-            <span className="connection">
-              <StatusDot
-                status={connectionStatus}
-                pulse={connectionStatus === "running"}
-              />
-              {!online ? "Offline" : apiError ? "API error" : "Polling 8s"}
-            </span>
-            <span className="mono muted last-update">
-              {lastUpdated ? relativeTime(lastUpdated, now) : "—"}
-            </span>
-            <button
-              type="button"
-              className={`button icon-button${refreshing ? " is-spinning" : ""}`}
-              onClick={refresh}
-              aria-label="Refresh run data"
-              title="Refresh (R)"
-            >
-              <Icon name="refresh" size={15} />
-            </button>
-          </div>
-        </div>
-
         <div className="main-content">
-          {!online || runs.error ? (
+          {!online || apiError ? (
             <div className="alert alert-warn banner" role="alert">
               <Icon name="alert" size={15} />
               <span>
                 {!online
                   ? "This browser is offline. Showing the last loaded state."
-                  : runs.data
-                    ? `Refresh failed: ${runs.error}. Showing the last loaded state.`
-                    : `Cannot reach the AgentFlow daemon: ${runs.error}`}
+                  : allRuns.data
+                    ? `Refresh failed: ${apiError}. Showing the last loaded state.`
+                    : `Cannot reach the AgentFlow daemon: ${apiError}`}
               </span>
               <button type="button" className="button small" onClick={refresh}>
                 Retry
@@ -607,7 +705,7 @@ export function App() {
             </div>
           ) : null}
 
-          {bootstrap.error && runs.data ? (
+          {bootstrap.error && allRuns.data ? (
             <div className="alert alert-warn banner" role="status">
               <Icon name="alert" size={15} />
               <span>
@@ -616,22 +714,49 @@ export function App() {
             </div>
           ) : null}
 
-          {runs.loading && !runs.data ? (
+          {(allRuns.loading && allRuns.data === null) ||
+          (runningRuns.loading && runningRuns.data === null) ? (
             <div className="main-loading">
               <Skeleton lines={3} className="hero-skeleton" />
               <Skeleton lines={9} />
             </div>
           ) : selectedRunId === null ? (
             <div className="main-empty">
-              {runs.error && !runs.data ? (
+              {runningUnavailable ? (
+                <StateBlock
+                  kind="error"
+                  title="Running workflows could not be loaded"
+                  detail={runningRuns.error ?? "The running filter failed."}
+                  actionLabel="Retry"
+                  onAction={runningRuns.retry}
+                />
+              ) : mode === "running" ? (
+                filteredRuns.length === 0 && search.trim() !== "" ? (
+                  <StateBlock
+                    kind="empty"
+                    title="No running workflows match"
+                    detail="Clear the search to see every running workflow."
+                    actionLabel="Clear search"
+                    onAction={clearSearch}
+                  />
+                ) : (
+                  <StateBlock
+                    kind="empty"
+                    title="No workflows running"
+                    detail="Nothing is executing in this project right now. Recent and completed runs are still available."
+                    actionLabel="Show recent runs"
+                    onAction={showRecent}
+                  />
+                )
+              ) : allRuns.error && !allRuns.data ? (
                 <StateBlock
                   kind="error"
                   title="Runs could not be loaded"
-                  detail={runs.error}
+                  detail={allRuns.error}
                   actionLabel="Retry"
-                  onAction={runs.retry}
+                  onAction={allRuns.retry}
                 />
-              ) : runs.data && runs.data.length === 0 ? (
+              ) : allRuns.data && allRuns.data.length === 0 ? (
                 <StateBlock
                   kind="empty"
                   title="No runs recorded"
@@ -642,14 +767,10 @@ export function App() {
               ) : (
                 <StateBlock
                   kind="empty"
-                  title="No runs in this view"
-                  detail={
-                    filteredRuns.length === 0
-                      ? "No persisted runs match the current view, status filter and search."
-                      : "Select a run from the navigator."
-                  }
-                  actionLabel="Show all runs"
-                  onAction={clearFilters}
+                  title="No runs match"
+                  detail="No persisted runs match this search."
+                  actionLabel="Clear search"
+                  onAction={clearSearch}
                 />
               )}
             </div>
@@ -661,6 +782,15 @@ export function App() {
                 demo={bootstrap.data?.demo.enabled ?? false}
                 now={now}
                 refreshing={refreshing}
+                hasArtifacts={hasArtifacts}
+                hasDetails={hasDetails}
+                detailsOpen={detailsOpen}
+                onToggleDetails={() => setDetailsOpen((value) => !value)}
+                onArtifacts={() => {
+                  document
+                    .getElementById("artifacts")
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }}
                 onRefresh={refresh}
                 headingRef={heroHeadingRef}
               />
@@ -672,13 +802,23 @@ export function App() {
               ) : null}
               {detail.error && !detail.data ? (
                 <div className="section">
-                  <StateBlock
-                    kind="error"
-                    title="Run snapshot unavailable"
-                    detail={detail.error}
-                    actionLabel="Retry"
-                    onAction={detail.retry}
-                  />
+                  {detail.errorStatus === 404 ? (
+                    <StateBlock
+                      kind="error"
+                      title="Run not found in this project"
+                      detail={`No persisted run matches ${selectedRunId} in the selected project and state directory. Deep links are never redirected to another run.`}
+                      actionLabel="Show recent runs"
+                      onAction={showRecent}
+                    />
+                  ) : (
+                    <StateBlock
+                      kind="error"
+                      title="Run snapshot unavailable"
+                      detail={detail.error}
+                      actionLabel="Retry"
+                      onAction={detail.retry}
+                    />
+                  )}
                 </div>
               ) : null}
               {detail.loading && !detail.data ? (
@@ -687,69 +827,111 @@ export function App() {
                 </div>
               ) : null}
               {runDetail ? (
-                sections.length === 0 ? (
-                  <div className="section">
-                    <StateBlock
-                      kind="empty"
-                      title="No sections configured"
-                      detail="This run's presentation declares an empty section list."
-                    />
-                  </div>
-                ) : (
-                  <div className="sections">
-                    {sections.map((section) => (
-                      <RunSection
+                <>
+                  {primarySections.map((section) =>
+                    section.kind === "timeline" ? (
+                      <section
+                        className="workflow-section"
                         key={section.id}
-                        section={section}
-                        run={runDetail}
-                        bootstrap={bootstrap.data}
-                        activity={activity}
-                        board={board}
-                        linked={runTasks}
-                        selectedAgentId={selectedAgentId}
-                        selectedTaskId={selectedTaskId}
-                        onSelectAgent={selectAgent}
-                        onSelectTask={selectTask}
-                        onOpenTasks={() => openInspectorTab("tasks")}
-                        online={online}
-                        lastUpdated={lastUpdated}
-                        now={now}
-                        refreshKey={refreshKey}
+                        aria-labelledby={`workflow-title-${section.id}`}
+                      >
+                        <div className="section-head">
+                          <h2
+                            className="section-title"
+                            id={`workflow-title-${section.id}`}
+                          >
+                            {section.title}
+                          </h2>
+                          <span className="section-meta">
+                            {count(runDetail.waves.length, "wave")}
+                          </span>
+                        </div>
+                        <TimelineSection
+                          run={runDetail}
+                          selectedAgentId={selectedAgentId}
+                          onSelectAgent={selectAgent}
+                        />
+                      </section>
+                    ) : section.kind === "artifacts" &&
+                      runDetail.artifacts.length > 0 ? (
+                      <ArtifactStrip
+                        key={section.id}
+                        title={section.title}
+                        artifacts={runDetail.artifacts}
                       />
-                    ))}
-                  </div>
-                )
+                    ) : null,
+                  )}
+                  {detailsOpen && hasDetails ? (
+                    <div className="run-details" id="run-details">
+                      <div className="section-head">
+                        <h2 className="section-title">Details</h2>
+                        <button
+                          type="button"
+                          className="button small section-action"
+                          onClick={() => setDetailsOpen(false)}
+                        >
+                          Hide details
+                        </button>
+                      </div>
+                      <div className="sections">
+                        {detailsSections.map((section) => (
+                          <RunSection
+                            key={section.id}
+                            section={section}
+                            run={runDetail}
+                            bootstrap={bootstrap.data}
+                            activity={activity}
+                            board={board}
+                            linked={runTasks}
+                            selectedAgentId={selectedAgentId}
+                            selectedTaskId={selectedTaskId}
+                            onSelectAgent={selectAgent}
+                            onSelectTask={selectTask}
+                            onOpenTasks={() => openInspectorTab("details")}
+                            online={online}
+                            lastUpdated={lastUpdated}
+                            now={now}
+                            refreshKey={refreshKey}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </>
               ) : null}
             </>
           )}
         </div>
       </main>
 
-      <div className="inspector-slot" id="pane-inspector" tabIndex={-1}>
-        <Inspector
-          run={detail.data}
-          agents={detail.data?.agents ?? []}
-          selectedAgent={activeAgent}
-          selectedAgentId={selectedAgentId}
-          onSelectAgent={selectAgent}
-          tab={tab}
-          onTabChange={openInspectorTab}
-          headRef={inspectorHeadRef}
-          activity={activity}
-          history={history}
-          board={board}
-          runTasks={runTasks}
-          agentTasks={agentTasks}
-          boardTask={boardTask}
-          selectedTaskId={selectedTaskId}
-          onSelectTask={selectTask}
-          onClearTask={() => setSelectedTaskId(null)}
-          bootstrap={bootstrap.data}
-          online={online}
-          lastUpdated={lastUpdated}
-          now={now}
-        />
-      </div>
+      {inspectorOpen ? (
+        <div className="inspector-slot" id="pane-inspector" tabIndex={-1}>
+          <Inspector
+            run={detail.data}
+            agents={detail.data?.agents ?? []}
+            selectedAgent={activeAgent}
+            selectedAgentId={selectedAgentId}
+            onSelectAgent={selectAgent}
+            tab={tab}
+            onTabChange={openInspectorTab}
+            onClose={closeInspector}
+            headRef={inspectorHeadRef}
+            activity={activity}
+            history={history}
+            board={board}
+            runTasks={runTasks}
+            agentTasks={agentTasks}
+            boardTask={boardTask}
+            selectedTaskId={selectedTaskId}
+            onSelectTask={selectTask}
+            onClearTask={() => setSelectedTaskId(null)}
+            bootstrap={bootstrap.data}
+            online={online}
+            lastUpdated={lastUpdated}
+            now={now}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -759,27 +941,32 @@ function CompactNav({
   onSelect,
   runs,
   demo,
+  showInspector,
   navRef,
 }: {
   pane: Pane;
   onSelect: (pane: Pane) => void;
   runs: number;
   demo: boolean;
+  showInspector: boolean;
   navRef: RefObject<HTMLElement | null>;
 }) {
+  const panes = PANES.filter(
+    (item) => item.id !== "inspector" || showInspector,
+  );
   const refs = useRef(new Map<Pane, HTMLButtonElement>());
   const move = (direction: 1 | -1) => {
     const index = Math.max(
       0,
-      PANES.findIndex((item) => item.id === pane),
+      panes.findIndex((item) => item.id === pane),
     );
-    const next = PANES[(index + direction + PANES.length) % PANES.length];
+    const next = panes[(index + direction + panes.length) % panes.length];
     if (!next) return;
     onSelect(next.id);
     refs.current.get(next.id)?.focus();
   };
   const activate = (index: number) => {
-    const next = PANES[index];
+    const next = panes[index];
     if (!next) return;
     onSelect(next.id);
     refs.current.get(next.id)?.focus();
@@ -792,7 +979,7 @@ function CompactNav({
         {demo ? <span className="demo-chip">demo</span> : null}
       </div>
       <div className="compact-panes">
-        {PANES.map((item, index) => (
+        {panes.map((item, index) => (
           <button
             key={item.id}
             ref={(element) => {
@@ -822,7 +1009,7 @@ function CompactNav({
                 activate(0);
               } else if (event.key === "End") {
                 event.preventDefault();
-                activate(PANES.length - 1);
+                activate(panes.length - 1);
               }
             }}
           >
@@ -840,14 +1027,15 @@ function CompactNav({
 
 function RunRail({
   containerRef,
-  view,
-  onView,
-  viewCounts,
-  filter,
-  onFilter,
+  mode,
+  onMode,
+  runningCount,
+  recentCount,
   search,
   onSearch,
+  onClearSearch,
   runs,
+  totalRuns,
   selectedRunId,
   onSelectRun,
   project,
@@ -859,18 +1047,19 @@ function RunRail({
   refreshing,
   now,
   onRefresh,
-  onClearFilters,
-  filtered,
+  onShowRecent,
+  runningUnavailable,
 }: {
   containerRef: RefObject<HTMLElement | null>;
-  view: View;
-  onView: (view: View) => void;
-  viewCounts: Record<View, number>;
-  filter: RunFilter;
-  onFilter: (filter: RunFilter) => void;
+  mode: RunListMode;
+  onMode: (mode: RunListMode) => void;
+  runningCount: number;
+  recentCount: number;
   search: string;
   onSearch: (value: string) => void;
+  onClearSearch: () => void;
   runs: RunSummary[];
+  totalRuns: number;
   selectedRunId: string | null;
   onSelectRun: (id: string) => void;
   project?: string;
@@ -882,8 +1071,8 @@ function RunRail({
   refreshing: boolean;
   now: number;
   onRefresh: () => void;
-  onClearFilters: () => void;
-  filtered: boolean;
+  onShowRecent: () => void;
+  runningUnavailable: boolean;
 }) {
   return (
     <aside
@@ -897,7 +1086,7 @@ function RunRail({
         <BrandMark />
         <div className="brand-copy">
           <span className="brand-name">agentflow</span>
-          <span className="brand-sub">operations console</span>
+          <span className="brand-sub">workflows</span>
         </div>
         {demo ? (
           <span className="demo-chip" title={demoLabel ?? "Demo fixture data"}>
@@ -911,53 +1100,33 @@ function RunRail({
         </p>
       ) : null}
 
-      <nav className="views" aria-label="Run views">
-        {VIEWS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className={`view-button${view === item.id ? " is-active" : ""}`}
-            aria-current={view === item.id ? "page" : undefined}
-            onClick={() => onView(item.id)}
-          >
-            <Icon name={item.icon} size={16} />
-            <span>{item.label}</span>
-            {viewCounts[item.id] > 0 ? (
-              <span className="view-count mono">{viewCounts[item.id]}</span>
-            ) : null}
-          </button>
-        ))}
-      </nav>
+      <div className="run-mode" role="group" aria-label="Run scope">
+        <button
+          type="button"
+          className={`run-mode-button${mode === "running" ? " is-active" : ""}`}
+          aria-pressed={mode === "running"}
+          onClick={() => onMode("running")}
+        >
+          <StatusDot status="running" pulse={runningCount > 0} />
+          <span>Running</span>
+          <span className="run-mode-count">{runningCount}</span>
+        </button>
+        <button
+          type="button"
+          className={`run-mode-button${mode === "all" ? " is-active" : ""}`}
+          aria-pressed={mode === "all"}
+          onClick={() => onMode("all")}
+        >
+          <span className="run-mode-dot" aria-hidden="true" />
+          <span>Recent</span>
+          <span className="run-mode-count">{recentCount}</span>
+        </button>
+      </div>
 
       <div className="rail-runs">
         <div className="rail-section-head">
-          <span>Runs</span>
+          <span>{mode === "running" ? "Running now" : "Recent runs"}</span>
           <span className="mono">{runs.length}</span>
-        </div>
-        <div
-          className="filters"
-          role="group"
-          aria-label="Filter runs by status"
-        >
-          {RUN_FILTERS.map((statusFilter) => (
-            <button
-              key={statusFilter}
-              type="button"
-              className={`filter-chip${filter === statusFilter ? " is-active" : ""}`}
-              aria-pressed={filter === statusFilter}
-              onClick={() => onFilter(statusFilter)}
-            >
-              {statusFilter === "historic"
-                ? "Historic"
-                : statusFilter === "completed"
-                  ? "Completed"
-                  : statusFilter === "all"
-                    ? "All"
-                    : statusFilter === "active"
-                      ? "Active"
-                      : "Failed"}
-            </button>
-          ))}
         </div>
         <label className="search">
           <Icon name="search" size={14} />
@@ -973,7 +1142,7 @@ function RunRail({
               type="button"
               className="search-clear"
               aria-label="Clear search"
-              onClick={() => onSearch("")}
+              onClick={onClearSearch}
             >
               <Icon name="close" size={12} />
             </button>
@@ -1001,12 +1170,12 @@ function RunRail({
                       {relativeTime(run.updatedAt, now)}
                     </span>
                   </span>
-                  <span className="run-meta mono">
+                  <span
+                    className={`run-meta run-status tone-${run.status === "running" ? "live" : run.status === "failed" ? "bad" : run.status === "completed" ? "good" : run.status === "paused" ? "warn" : "idle"}`}
+                  >
+                    {statusLabel(run.status)}
+                    <span className="sep">·</span>
                     {run.strategy}
-                    <span className="sep">·</span>
-                    {run.adapter}
-                    <span className="sep">·</span>
-                    {shortId(run.id, 9)}
                   </span>
                 </span>
               </button>
@@ -1016,30 +1185,46 @@ function RunRail({
 
         {runs.length === 0 ? (
           <div className="rail-empty">
-            <p>
-              {viewCounts.all === 0
-                ? "No runs recorded."
-                : "No runs match this view."}
-            </p>
-            {filtered ? (
-              <button
-                type="button"
-                className="button small"
-                onClick={onClearFilters}
-              >
-                Clear filters
-              </button>
-            ) : null}
+            {search.trim() !== "" ? (
+              <>
+                <p>No runs match this search.</p>
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={onClearSearch}
+                >
+                  Clear search
+                </button>
+              </>
+            ) : mode === "running" ? (
+              <>
+                <p>No workflows running.</p>
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={onShowRecent}
+                >
+                  Show recent runs
+                </button>
+              </>
+            ) : totalRuns === 0 ? (
+              <p>No runs recorded.</p>
+            ) : (
+              <p>No runs match.</p>
+            )}
           </div>
+        ) : null}
+        {runningUnavailable && mode === "running" ? (
+          <p className="inline-error" role="alert">
+            Running list could not be refreshed; recent data may be incomplete.
+          </p>
         ) : null}
       </div>
 
       <div className="rail-footer">
         <div className="rail-connection">
           <StatusDot status={!online || apiError ? "failed" : "running"} />
-          <span>
-            {!online ? "Offline" : apiError ? "API error" : "Live polling"}
-          </span>
+          <span>{!online ? "Offline" : apiError ? "API error" : "Live"}</span>
           <span className="mono">
             {lastUpdated ? relativeTime(lastUpdated, now) : "—"}
           </span>
@@ -1065,6 +1250,11 @@ function RunHero({
   demo,
   now,
   refreshing,
+  hasArtifacts,
+  hasDetails,
+  detailsOpen,
+  onToggleDetails,
+  onArtifacts,
   onRefresh,
   headingRef,
 }: {
@@ -1073,6 +1263,11 @@ function RunHero({
   demo: boolean;
   now: number;
   refreshing: boolean;
+  hasArtifacts: boolean;
+  hasDetails: boolean;
+  detailsOpen: boolean;
+  onToggleDetails: () => void;
+  onArtifacts: () => void;
   onRefresh: () => void;
   headingRef: RefObject<HTMLHeadingElement | null>;
 }) {
@@ -1085,33 +1280,45 @@ function RunHero({
   const strategy = run?.strategy ?? summary?.strategy ?? "unknown";
   const adapter = run?.config.adapter ?? summary?.adapter ?? "unknown";
   const updatedAt = run?.updatedAt ?? summary?.updatedAt;
-  const waves = run?.waves.length;
   const agents = run?.agents ?? [];
-  const agentTotal = agents.length || summary?.agents?.length || 0;
-  const succeeded = agents.filter(
-    (agent) => agent.status === "succeeded",
-  ).length;
-  const running = agents.filter((agent) => agent.status === "running").length;
-  const failed = agents.filter((agent) => agent.status === "failed").length;
-  const turns = agents.reduce((total, agent) => total + agent.turns, 0);
+  const progress = runStepProgress(agents);
+  const completion =
+    progress.total > 0 ? percent(progress.done, progress.total) : 0;
   const artifacts = run?.artifacts ?? [];
   const artifactIssues = artifacts.filter(
     (artifact) => artifact.state === "missing" || artifact.state === "invalid",
   ).length;
-  const completion = agentTotal > 0 ? percent(succeeded, agentTotal) : 0;
+  const statusCopy =
+    status === "running"
+      ? progress.running > 0
+        ? `${progress.running} ${progress.running === 1 ? "step" : "steps"} running`
+        : "Run is running"
+      : status === "failed"
+        ? progress.failed > 0
+          ? `${progress.failed} ${progress.failed === 1 ? "step" : "steps"} failed`
+          : "Run failed"
+        : status === "paused"
+          ? "Paused — waiting for the operator"
+          : status === "completed"
+            ? progress.total > 0
+              ? `All ${progress.total} ${progress.total === 1 ? "step" : "steps"} settled`
+              : "Run completed"
+            : status === "idle"
+              ? "Open — no turn is executing"
+              : status === "cancelled"
+                ? "Run cancelled"
+                : "Status unavailable";
 
   return (
-    <header className="hero">
+    <header className="hero run-header">
       <div className="hero-kicker">
         <span className="eyebrow">{strategy}</span>
         <span className="kicker-sep" aria-hidden="true">
           /
         </span>
         <span className="mono muted">{adapter}</span>
-        <StatusPill status={status} />
         {run?.sealed ? <Tag>sealed</Tag> : null}
         {run?.stopped ? <Tag tone="warn">stopped</Tag> : null}
-        {run?.revision !== undefined ? <Tag>rev {run.revision}</Tag> : null}
         {demo ? <Tag tone="warn">demo fixture</Tag> : null}
       </div>
       <div className="hero-heading">
@@ -1120,7 +1327,7 @@ function RunHero({
             {name}
           </h1>
           <div className="hero-sub">
-            <span className="mono">{id}</span>
+            <span className="mono">{shortId(id, 18)}</span>
             <CopyButton value={id} label="Copy run id" />
             <span className="hero-updated" title={absoluteTime(updatedAt)}>
               updated {relativeTime(updatedAt, now)}
@@ -1128,106 +1335,67 @@ function RunHero({
           </div>
         </div>
         <div className="hero-actions">
+          {hasArtifacts ? (
+            <button type="button" className="button" onClick={onArtifacts}>
+              Artifacts
+              <span
+                className={`action-count${artifactIssues > 0 ? " is-bad" : ""}`}
+              >
+                {artifacts.length}
+              </span>
+            </button>
+          ) : null}
+          {hasDetails ? (
+            <button
+              type="button"
+              className="button"
+              aria-expanded={detailsOpen}
+              aria-controls="run-details"
+              onClick={onToggleDetails}
+            >
+              {detailsOpen ? "Hide details" : "Details"}
+            </button>
+          ) : null}
           <button
             type="button"
-            className={`button${refreshing ? " is-spinning" : ""}`}
+            className={`button icon-button${refreshing ? " is-spinning" : ""}`}
             onClick={onRefresh}
             aria-label="Refresh this run"
+            title="Refresh (R)"
           >
-            <Icon name="refresh" size={14} />
-            Refresh
+            <Icon name="refresh" size={15} />
           </button>
         </div>
       </div>
-      <div className="metrics">
-        <Metric
-          value={
-            run
-              ? String(agentTotal)
-              : summary?.agents
-                ? String(summary.agents.length)
-                : "—"
-          }
-          label="Steps"
-          detail={
-            run
-              ? agentTotal > 0
-                ? `${succeeded} done${running > 0 ? ` · ${running} running` : ""}${failed > 0 ? ` · ${failed} failed` : ""}`
-                : "no step data"
-              : summary?.agents
-                ? "loading step detail"
-                : "no step data"
-          }
-        />
-        <Metric
-          value={run ? String(turns) : "—"}
-          label="Turns"
-          detail={
-            run
-              ? agents.length > 0
-                ? "persisted across steps"
-                : "no turns recorded"
-              : "loading"
-          }
-        />
-        <Metric
-          value={waves === undefined ? "—" : String(waves)}
-          label="Waves"
-          detail={waves === undefined ? "no wave data" : count(waves, "phase")}
-        />
-        <Metric
-          value={run ? String(artifacts.length) : "—"}
-          label="Artifacts"
-          detail={
-            run
-              ? artifactIssues > 0
-                ? `${artifactIssues} issue${artifactIssues === 1 ? "" : "s"}`
-                : "all accounted for"
-              : "no artifact data"
-          }
-          tone={artifactIssues > 0 ? "bad" : undefined}
-        />
-      </div>
-      <div className="hero-progress">
-        <div
-          className="progress-track"
-          role="progressbar"
-          aria-label="Step completion"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={completion}
+      <div className="hero-status">
+        <StatusPill status={status} />
+        <span
+          className={`hero-status-copy tone-${status === "running" ? "live" : status === "failed" ? "bad" : status === "completed" ? "good" : status === "paused" ? "warn" : "idle"}`}
         >
-          <span style={{ width: `${completion}%` }} />
-        </div>
-        <span className="mono">
-          {run
-            ? agentTotal > 0
-              ? `${completion}% complete`
-              : "no steps"
-            : "loading steps"}
+          {statusCopy}
         </span>
+        {progress.total > 0 ? (
+          <span className="hero-done">
+            {progress.done} of {progress.total} done
+          </span>
+        ) : null}
       </div>
+      {progress.total > 0 ? (
+        <div className="hero-progress">
+          <div
+            className="progress-track"
+            role="progressbar"
+            aria-label="Step completion"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={completion}
+          >
+            <span style={{ width: `${completion}%` }} />
+          </div>
+          <span className="mono">{completion}%</span>
+        </div>
+      ) : null}
     </header>
-  );
-}
-
-function Metric({
-  value,
-  label,
-  detail,
-  tone,
-}: {
-  value: string;
-  label: string;
-  detail: string;
-  tone?: "bad";
-}) {
-  return (
-    <div className={`metric${tone ? ` tone-${tone}` : ""}`}>
-      <span className="metric-value mono">{value}</span>
-      <span className="metric-label">{label}</span>
-      <span className="metric-detail">{detail}</span>
-    </div>
   );
 }
 
@@ -1403,5 +1571,56 @@ function sectionMeta(
       return run.status === "failed" ? "attention" : undefined;
     default:
       return undefined;
+  }
+}
+
+/**
+ * Details only carries non-empty, meaningful data. The workflow, overview and
+ * artifacts are primary; tasks and modules disappear when the optional
+ * integration has nothing to show, while explicit errors remain visible.
+ */
+function detailsSectionHasContent(
+  section: import("./model").PresentationSection,
+  run: RunDetail | null,
+  activityCount: number,
+  activityError: boolean,
+  board: ResourceView<import("./model").BoardData>,
+  linked: ResourceView<import("./model").RunTasks>,
+  modules: readonly import("./model").ModuleInfo[],
+): boolean {
+  if (run === null) return false;
+  switch (section.kind) {
+    case "timeline":
+    case "agents":
+    case "artifacts":
+      return false;
+    case "overview":
+    case "diagnostics":
+      return true;
+    case "goals":
+      return run.goals.length > 0;
+    case "tasks": {
+      const linkedTasks =
+        linked.data?.state === "available" ? linked.data.tasks.length : 0;
+      const boardTasks =
+        board.data?.state === "available" ? board.data.tasks.length : 0;
+      return (
+        linkedTasks > 0 ||
+        boardTasks > 0 ||
+        linked.error !== null ||
+        board.error !== null
+      );
+    }
+    case "activity":
+      return activityCount > 0 || activityError;
+    case "module":
+      return modules.some(
+        (module) =>
+          module.id === section.module ||
+          module.section?.id === section.id ||
+          module.section?.module === section.module,
+      );
+    default:
+      return true;
   }
 }

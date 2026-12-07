@@ -72,6 +72,19 @@ export function titleCase(value: string): string {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+/**
+ * Names in the workflow screen are human labels, not persisted identifiers.
+ * A provider agent may be addressed as `run-id:planner`; show `Planner`.
+ */
+export function humanizeIdentifier(value: string): string {
+  const tail = value.includes(":")
+    ? value.slice(value.lastIndexOf(":") + 1)
+    : value;
+  const words = tail.replace(/[_-]+/g, " ").trim();
+  if (words === "") return value;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 export function truncate(value: string, limit: number): string {
   if (value.length <= limit) return value;
   return `${value.slice(0, Math.max(0, limit - 1))}…`;
